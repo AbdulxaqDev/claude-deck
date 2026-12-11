@@ -73,7 +73,7 @@ impl HistoryCache {
                 Some((path, id, md.modified().unwrap_or(UNIX_EPOCH), md.len()))
             })
             .collect();
-        files.sort_by(|a, b| b.2.cmp(&a.2));
+        files.sort_by_key(|a| std::cmp::Reverse(a.2));
 
         let mut out = Vec::new();
         let mut cache = self.entries.lock().unwrap();
