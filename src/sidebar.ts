@@ -1,0 +1,267 @@
+// Sidebar rendering: project switcher, CHATS, HISTORY, hooks footer.
+// Rebuilt from a plain model on every change (lists are small). All user text
+// goes through textContent — never innerHTML.
+
+export type ChatStatus = "running" | "waiting" | "done" | "idle" | null;
+
+export interface RecentProject {
+  path: string;
+  name: string;
+  lastOpened: number;
+}
+
+export interface SessionInfo {
+  sessionId: string;
+  title: string;
+  mtimeMs: number;
+  size: number;
+}
+
+export interface ChatView {
+  id: string;
+  name: string;
+  status: ChatStatus;
+  unread: boolean;
+  exited: boolean;
+  active: boolean;
+}
+
+export type Editing = { kind: "new" } | { kind: "rename"; chatId: string } | null;
+
+export interface SidebarModel {
+  projects: RecentProject[];
+  current: RecentProject | null;
+  menuOpen: boolean;
+  otherAttention: number;
+  chats: ChatView[];
+  history: SessionInfo[];
+  editing: Editing;
+  draft: string;
+  hooks: { enabled: boolean; error: string | null } | null;
+  showHooksPrompt: boolean;
+}
+
+export interface SidebarActions {
+  toggleMenu(open?: boolean): void;
+  selectProject(path: string): void;
+  removeProject(path: string): void;
+  openProject(): void;
+  selectChat(id: string): void;
+  startNewChat(): void;
+  startRename(id: string): void;
+  draftChanged(v: string): void;
+  commitEdit(): void;
+  cancelEdit(): void;
+  closeChat(id: string): void;
+  openHistory(s: SessionInfo): void;
+  openHooks(): void;
+  dismissHooksPrompt(): void;
+}
+
+function h<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  cls?: string,
+  text?: string,
+): HTMLElementTagNameMap[K] {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+export function relTime(ms: number): string {
+  const s = Math.max(0, (Date.now() - ms) / 1000);
+  if (s < 60) return "now";
+  if (s < 3600) return `${Math.floor(s / 60)}m`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h`;
+  if (s < 86400 * 30) return `${Math.floor(s / 86400)}d`;
+  return new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
+export function statusIcon(c: { status: ChatStatus; unread: boolean; exited: boolean }): HTMLElement {
+  const st = c.exited ? "exited" : (c.status ?? "none");
+  const el = h("span", `st st-${st}${c.unread && st === "done" ? " unread" : ""}`);
+  el.title = {
+    running: "Working…",
+    waiting: "Needs your input",
+    done: c.unread ? "Finished (unread)" : "Finished",
+    idle: "Idle",
+    exited: "Process exited",
+    none: "",
+  }[st] ?? "";
+  return el;
+}
+
+export class Sidebar {
+  constructor(
+    private root: HTMLElement,
+    private a: SidebarActions,
+  ) {
+    // Close the project menu on outside clicks.
+    document.addEventListener("mousedown", (e) => {
+      if (!this.menuOpen) return;
+      const t = e.target as HTMLElement;
+      if (!t.closest(".sb-project")) this.a.toggleMenu(false);
+    });
+  }
+
+  private menuOpen = false;
+
+  render(m: SidebarModel) {
+    this.menuOpen = m.menuOpen;
+    const r = this.root;
+    r.replaceChildren();
+    r.appendChild(h("div", "sb-drag")).setAttribute("data-tauri-drag-region", "");
+
+    // Project switcher
+    const proj = r.appendChild(h("div", "sb-project"));
+    const btn = proj.appendChild(h("button", "sb-project-btn"));
+    btn.appendChild(h("span", "name", m.current ? m.current.name : "No project"));
+    if (m.otherAttention > 0) {
+      const b = btn.appendChild(h("span", "attn", String(m.otherAttention)));
+      b.title = "Chats in other projects need attention";
+    }
+    btn.appendChild(h("span", "chev", "▾"));
+    if (m.current) btn.title = m.current.path;
+    btn.onclick = () => this.a.toggleMenu(!m.menuOpen);
+    if (m.menuOpen) proj.appendChild(this.projectMenu(m));
+
+    const scroll = r.appendChild(h("div", "sb-scroll"));
+    if (m.current) {
+      // CHATS
+      const sec = scroll.appendChild(h("div", "sb-section"));
+      sec.appendChild(h("span", "grow", "CHATS"));
+      const plus = sec.appendChild(h("button", undefined, "+"));
+      plus.title = "New chat (⌘T)";
+      plus.onclick = () => this.a.startNewChat();
+      m.chats.forEach((c, i) => scroll.appendChild(this.chatRow(m, c, i)));
+      if (m.editing?.kind === "new") {
+        const row = scroll.appendChild(h("div", "sb-item"));
+        row.appendChild(h("span", "st st-none"));
+        row.appendChild(this.input(m, "Chat name"));
+      } else {
+        const add = scroll.appendChild(h("div", "sb-item sb-new"));
+        add.appendChild(h("span", "st", "+"));
+        add.appendChild(h("span", "label", "New chat"));
+        add.appendChild(h("span", "meta", "⌘T"));
+        add.onclick = () => this.a.startNewChat();
+      }
+
+      // HISTORY
+      const hs = scroll.appendChild(h("div", "sb-section"));
+      hs.appendChild(h("span", "grow", "HISTORY"));
+      if (m.history.length === 0) scroll.appendChild(h("div", "sb-empty", "No saved sessions"));
+      for (const s of m.history) {
+        const row = scroll.appendChild(h("div", "sb-item history"));
+        row.title = `${s.title}\nResume session ${s.sessionId}`;
+        row.appendChild(h("span", "label", s.title));
+        row.appendChild(h("span", "meta", relTime(s.mtimeMs)));
+        row.onclick = () => this.a.openHistory(s);
+      }
+    }
+
+    // Footer: status-hooks state
+    const f = r.appendChild(h("div", "sb-footer"));
+    if (m.showHooksPrompt && m.hooks && !m.hooks.enabled) {
+      const p = f.appendChild(h("div", "sb-prompt"));
+      p.appendChild(h("p", undefined, "Show live status icons (working / needs input / done) for each chat?"));
+      const row = p.appendChild(h("div", "row"));
+      const en = row.appendChild(h("button", "btn primary", "Enable…"));
+      en.onclick = () => this.a.openHooks();
+      const no = row.appendChild(h("button", "btn", "Not now"));
+      no.onclick = () => this.a.dismissHooksPrompt();
+    }
+    const row = f.appendChild(h("div", "row"));
+    const state = !m.hooks ? "off" : m.hooks.error ? "err" : m.hooks.enabled ? "on" : "off";
+    row.appendChild(h("span", `dot ${state}`));
+    row.appendChild(
+      h("span", "grow", state === "on" ? "Status icons on" : state === "err" ? "Status hooks: error" : "Status icons off"),
+    );
+    const set = row.appendChild(h("button", "link", "Setup"));
+    set.onclick = () => this.a.openHooks();
+  }
+
+  private projectMenu(m: SidebarModel): HTMLElement {
+    const menu = h("div", "sb-menu");
+    for (const p of m.projects) {
+      const it = menu.appendChild(h("div", "sb-menu-item"));
+      const g = it.appendChild(h("div", "grow"));
+      g.appendChild(h("div", "title", p.name));
+      g.appendChild(h("div", "sub", p.path));
+      it.title = p.path;
+      it.onclick = () => this.a.selectProject(p.path);
+      const x = it.appendChild(h("button", "x", "×"));
+      x.title = "Remove from recent projects";
+      x.onclick = (e) => {
+        e.stopPropagation();
+        this.a.removeProject(p.path);
+      };
+    }
+    if (m.projects.length) menu.appendChild(h("div", "sb-menu-sep"));
+    const open = menu.appendChild(h("div", "sb-menu-item"));
+    open.appendChild(h("span", "grow", "Open project…"));
+    open.appendChild(h("span", "kbd", "⌘O"));
+    open.onclick = () => this.a.openProject();
+    return menu;
+  }
+
+  private chatRow(m: SidebarModel, c: ChatView, i: number): HTMLElement {
+    const row = h(
+      "div",
+      `sb-item${c.active ? " active" : ""}${c.unread ? " unread" : ""}${c.exited ? " exited" : ""}`,
+    );
+    row.appendChild(statusIcon(c));
+    if (m.editing?.kind === "rename" && m.editing.chatId === c.id) {
+      row.appendChild(this.input(m, "Chat name"));
+      return row;
+    }
+    row.appendChild(h("span", "label", c.name));
+    if (i < 9) row.appendChild(h("span", "num", String(i + 1))).title = `⌘${i + 1}`;
+    const x = row.appendChild(h("button", "close", "×"));
+    x.title = "Close chat (⌘W)";
+    x.onclick = (e) => {
+      e.stopPropagation();
+      this.a.closeChat(c.id);
+    };
+    row.onclick = () => this.a.selectChat(c.id);
+    row.ondblclick = (e) => {
+      e.preventDefault();
+      this.a.startRename(c.id);
+    };
+    return row;
+  }
+
+  private input(m: SidebarModel, placeholder: string): HTMLInputElement {
+    const inp = h("input", "sb-input");
+    inp.placeholder = placeholder;
+    inp.value = m.draft;
+    inp.spellcheck = false;
+    inp.maxLength = 80;
+    inp.oninput = () => this.a.draftChanged(inp.value);
+    let done = false;
+    inp.onkeydown = (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        done = true;
+        this.a.commitEdit();
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        done = true;
+        this.a.cancelEdit();
+      }
+    };
+    inp.onblur = () => {
+      if (done || !inp.isConnected) return;
+      done = true;
+      // Rename commits on blur (like Finder); a new-chat prompt is cancelled.
+      if (m.editing?.kind === "rename") this.a.commitEdit();
+      else this.a.cancelEdit();
+    };
+    requestAnimationFrame(() => {
+      if (!inp.isConnected) return;
+      inp.focus();
+      inp.setSelectionRange(inp.value.length, inp.value.length);
+    });
+    return inp;
+  }
+}

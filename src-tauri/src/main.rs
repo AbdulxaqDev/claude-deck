@@ -1,0 +1,454 @@
+// Prevents an additional console window on Windows in release; harmless on macOS.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod history;
+mod hooks;
+mod projects;
+mod pty;
+mod state_sock;
+
+use history::{HistoryCache, SessionInfo};
+use notify::{RecursiveMode, Watcher};
+use projects::{Projects, RecentProject};
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tauri::ipc::{Channel, InvokeResponseBody};
+use tauri::menu::{MenuBuilder, MenuItem, SubmenuBuilder};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
+
+const HISTORY_CAP: usize = 30;
+
+struct AppState {
+    home: PathBuf,
+    claude_projects: PathBuf,
+    sock_path: PathBuf,
+    sock_ok: bool,
+    pty: Arc<pty::PtyManager>,
+    projects: Projects,
+    history: HistoryCache,
+    /// Encoded dir name of the project whose history the UI shows.
+    watched: Arc<Mutex<Option<String>>>,
+    _watcher: Mutex<Option<notify::RecommendedWatcher>>,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct ChatStateEvent {
+    chat_id: String,
+    state: String,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct PtyExitEvent {
+    chat_id: String,
+    code: Option<u32>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppInfo {
+    home: String,
+    version: String,
+    status_socket: bool,
+    hooks_prompt_dismissed: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudeCheck {
+    found: bool,
+    path: Option<String>,
+}
+
+#[tauri::command]
+fn app_info(st: State<AppState>) -> AppInfo {
+    AppInfo {
+        home: st.home.display().to_string(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        status_socket: st.sock_ok,
+        hooks_prompt_dismissed: st.projects.hooks_prompt_dismissed(),
+    }
+}
+
+#[tauri::command]
+async fn check_claude() -> ClaudeCheck {
+    tauri::async_runtime::spawn_blocking(|| {
+        let (_, launcher) = pty::shells();
+        let out = std::process::Command::new(launcher)
+            .args(["-l", "-c", pty::CHECK_SCRIPT])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {
+                let p = String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .last()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                ClaudeCheck {
+                    found: !p.is_empty(),
+                    path: (!p.is_empty()).then_some(p),
+                }
+            }
+            _ => ClaudeCheck {
+                found: false,
+                path: None,
+            },
+        }
+    })
+    .await
+    .unwrap_or(ClaudeCheck {
+        found: false,
+        path: None,
+    })
+}
+
+#[tauri::command]
+fn projects_list(st: State<AppState>) -> Vec<RecentProject> {
+    st.projects.recent()
+}
+
+#[tauri::command]
+fn project_touch(st: State<AppState>, path: String) -> Result<Vec<RecentProject>, String> {
+    if !Path::new(&path).is_dir() {
+        return Err(format!("{path} is not a folder"));
+    }
+    Ok(st.projects.touch(&path))
+}
+
+#[tauri::command]
+fn project_remove(st: State<AppState>, path: String) -> Vec<RecentProject> {
+    st.projects.remove(&path)
+}
+
+#[tauri::command]
+fn chat_names(st: State<AppState>) -> HashMap<String, String> {
+    st.projects.chat_names()
+}
+
+#[tauri::command]
+fn set_chat_name(st: State<AppState>, session_id: String, name: String) {
+    st.projects.set_chat_name(&session_id, &name);
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+fn pty_spawn(
+    app: AppHandle,
+    st: State<AppState>,
+    chat_id: String,
+    cwd: String,
+    args: Vec<String>,
+    cols: u16,
+    rows: u16,
+    on_data: Channel<InvokeResponseBody>,
+) -> Result<(), String> {
+    let cwd = PathBuf::from(cwd);
+    if !cwd.is_dir() {
+        return Err(format!("project folder does not exist: {}", cwd.display()));
+    }
+    let mut env = vec![("CLAUDE_DECK_CHAT".to_string(), chat_id.clone())];
+    if st.sock_ok {
+        env.push((
+            "CLAUDE_DECK_SOCK".into(),
+            st.sock_path.display().to_string(),
+        ));
+    }
+    let cmd = pty::build_command(&pty::SpawnOpts {
+        cwd: &cwd,
+        claude_args: &args,
+        env: &env,
+    });
+    let exit_chat = chat_id.clone();
+    st.pty.spawn(
+        &chat_id,
+        cmd,
+        cols,
+        rows,
+        move |bytes| {
+            let _ = on_data.send(InvokeResponseBody::Raw(bytes));
+        },
+        move |code| {
+            let _ = app.emit(
+                "pty-exit",
+                PtyExitEvent {
+                    chat_id: exit_chat,
+                    code,
+                },
+            );
+        },
+    )
+}
+
+#[tauri::command]
+fn pty_write(
+    st: State<AppState>,
+    chat_id: String,
+    data: String,
+    binary: Option<bool>,
+) -> Result<(), String> {
+    if binary == Some(true) {
+        // xterm's onBinary: each char is one byte (latin-1).
+        let bytes: Vec<u8> = data.chars().map(|c| c as u32 as u8).collect();
+        return st.pty.write(&chat_id, &bytes);
+    }
+    st.pty.write(&chat_id, data.as_bytes())
+}
+
+#[tauri::command]
+fn pty_resize(st: State<AppState>, chat_id: String, cols: u16, rows: u16) -> Result<(), String> {
+    st.pty.resize(&chat_id, cols, rows)
+}
+
+#[tauri::command]
+fn pty_kill(st: State<AppState>, chat_id: String) {
+    st.pty.kill(&chat_id);
+}
+
+#[tauri::command]
+async fn history_list(app: AppHandle, project: String, exclude: Vec<String>) -> Vec<SessionInfo> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        let exclude: HashSet<String> = exclude.into_iter().collect();
+        let names = st.projects.chat_names();
+        let mut list = st
+            .history
+            .list(&st.claude_projects, &project, &exclude, HISTORY_CAP);
+        for s in &mut list {
+            if let Some(n) = names.get(&s.session_id) {
+                s.title = n.clone();
+            }
+        }
+        list
+    })
+    .await
+    .unwrap_or_default()
+}
+
+#[tauri::command]
+fn history_watch(st: State<AppState>, project: Option<String>) {
+    *st.watched.lock().unwrap() = project.map(|p| history::encode_project_path(&p));
+}
+
+#[tauri::command]
+fn session_exists(st: State<AppState>, project: String, session_id: String) -> bool {
+    history::session_exists(&st.claude_projects, &project, &session_id)
+}
+
+#[tauri::command]
+fn set_badge(app: AppHandle, count: u32) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.set_badge_count(if count == 0 { None } else { Some(count as i64) });
+    }
+}
+
+#[tauri::command]
+fn hooks_status(st: State<AppState>) -> hooks::HooksStatus {
+    hooks::status(&st.home)
+}
+
+#[tauri::command]
+fn hooks_enable(st: State<AppState>) -> Result<hooks::HooksStatus, String> {
+    hooks::enable(&st.home)?;
+    Ok(hooks::status(&st.home))
+}
+
+#[tauri::command]
+fn hooks_disable(st: State<AppState>) -> Result<hooks::HooksStatus, String> {
+    hooks::disable(&st.home)?;
+    Ok(hooks::status(&st.home))
+}
+
+#[tauri::command]
+fn set_hooks_prompt_dismissed(st: State<AppState>, dismissed: bool) {
+    st.projects.set_hooks_prompt_dismissed(dismissed);
+}
+
+/// Watch ~/.claude/projects (FSEvents, recursive) and emit a throttled
+/// "history-changed" when files of the currently shown project change.
+fn start_history_watcher(
+    app: &AppHandle,
+    root: &Path,
+    watched: Arc<Mutex<Option<String>>>,
+) -> Option<notify::RecommendedWatcher> {
+    if !root.is_dir() {
+        return None;
+    }
+    let (tx, rx) = mpsc::channel::<()>();
+    let root_owned = root.to_path_buf();
+    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        let Ok(ev) = res else { return };
+        let Some(dir) = watched.lock().unwrap().clone() else {
+            return;
+        };
+        let prefix = root_owned.join(&dir);
+        if ev.paths.iter().any(|p| p.starts_with(&prefix)) {
+            let _ = tx.send(());
+        }
+    })
+    .ok()?;
+    watcher.watch(root, RecursiveMode::Recursive).ok()?;
+    let app = app.clone();
+    std::thread::Builder::new()
+        .name("history-watch".into())
+        .spawn(move || {
+            let mut last_emit = Instant::now() - Duration::from_secs(10);
+            while rx.recv().is_ok() {
+                // Settle 300 ms, and emit at most once every 2 s.
+                let until = (Instant::now() + Duration::from_millis(300))
+                    .max(last_emit + Duration::from_secs(2));
+                loop {
+                    let now = Instant::now();
+                    if now >= until {
+                        break;
+                    }
+                    match rx.recv_timeout(until - now) {
+                        Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+                let _ = app.emit("history-changed", ());
+                last_emit = Instant::now();
+            }
+        })
+        .ok()?;
+    Some(watcher)
+}
+
+fn build_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    let item =
+        |id: &str, label: &str, accel: &str| MenuItem::with_id(app, id, label, true, Some(accel));
+    let app_menu = SubmenuBuilder::new(app, "Claude Deck")
+        .about(None)
+        .separator()
+        .services()
+        .separator()
+        .hide()
+        .hide_others()
+        .show_all()
+        .separator()
+        .quit()
+        .build()?;
+    let file = SubmenuBuilder::new(app, "File")
+        .item(&item("new_chat", "New Chat", "CmdOrCtrl+T")?)
+        .item(&item("open_project", "Open Project…", "CmdOrCtrl+O")?)
+        .separator()
+        .item(&item("close_chat", "Close Chat", "CmdOrCtrl+W")?)
+        .build()?;
+    let edit = SubmenuBuilder::new(app, "Edit")
+        .copy()
+        .paste()
+        .separator()
+        .item(&item("select_all", "Select All", "CmdOrCtrl+A")?)
+        .build()?;
+    let mut chats = SubmenuBuilder::new(app, "Chats")
+        .item(&item("prev_chat", "Previous Chat", "CmdOrCtrl+Shift+[")?)
+        .item(&item("next_chat", "Next Chat", "CmdOrCtrl+Shift+]")?)
+        .separator();
+    for i in 1..=9 {
+        chats = chats.item(&item(
+            &format!("chat_{i}"),
+            &format!("Chat {i}"),
+            &format!("CmdOrCtrl+{i}"),
+        )?);
+    }
+    let chats = chats.build()?;
+    let window = SubmenuBuilder::new(app, "Window")
+        .minimize()
+        .maximize()
+        .fullscreen()
+        .build()?;
+    MenuBuilder::new(app)
+        .items(&[&app_menu, &file, &edit, &chats, &window])
+        .build()
+}
+
+fn main() {
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let handle = app.handle().clone();
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/"));
+            let data_dir = app
+                .path()
+                .app_data_dir()
+                .unwrap_or_else(|_| home.join(".claude-deck"));
+            let claude_projects = home.join(".claude").join("projects");
+            let sock_path = state_sock::socket_path(&home);
+            let emit_handle = handle.clone();
+            let sock_ok = match state_sock::start(&sock_path, move |chat_id, state| {
+                let _ = emit_handle.emit("chat-state", ChatStateEvent { chat_id, state });
+            }) {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("claude-deck: status socket unavailable: {e}");
+                    false
+                }
+            };
+            // Keep an already-installed hook helper up to date with this app version.
+            if hooks::script_path(&home).is_file() {
+                let _ = hooks::install_script(&home);
+            }
+            let watched = Arc::new(Mutex::new(None));
+            let watcher = start_history_watcher(&handle, &claude_projects, watched.clone());
+            app.manage(AppState {
+                home,
+                claude_projects,
+                sock_path,
+                sock_ok,
+                pty: Arc::new(pty::PtyManager::default()),
+                projects: Projects::load(&data_dir),
+                history: HistoryCache::default(),
+                watched,
+                _watcher: Mutex::new(watcher),
+            });
+            let menu = build_menu(&handle)?;
+            app.set_menu(menu)?;
+            app.on_menu_event(|app, ev| {
+                let _ = app.emit("menu", ev.id().0.clone());
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            app_info,
+            check_claude,
+            projects_list,
+            project_touch,
+            project_remove,
+            chat_names,
+            set_chat_name,
+            pty_spawn,
+            pty_write,
+            pty_resize,
+            pty_kill,
+            history_list,
+            history_watch,
+            session_exists,
+            set_badge,
+            hooks_status,
+            hooks_enable,
+            hooks_disable,
+            set_hooks_prompt_dismissed,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building Claude Deck");
+
+    app.run(|app, event| {
+        if let RunEvent::Exit = event {
+            if let Some(st) = app.try_state::<AppState>() {
+                st.pty.kill_all();
+                let _ = std::fs::remove_file(&st.sock_path);
+            }
+        }
+    });
+}

@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Claude Deck</title>
+  </head>
+  <body>
+    <div id="app">
+      <aside id="sidebar"></aside>
+      <main id="main">
+        <header id="titlebar" data-tauri-drag-region>
+          <span id="title-chat" data-tauri-drag-region></span>
+          <span id="title-path" data-tauri-drag-region></span>
+        </header>
+        <div id="banner" hidden></div>
+        <div id="terminals"></div>
+        <div id="empty" hidden></div>
+      </main>
+    </div>
+    <div id="modal-root"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

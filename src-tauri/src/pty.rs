@@ -1,0 +1,465 @@
+//! PTY sessions: one per chat, running `claude` through the user's login shell.
+//!
+//! Per session there are two threads, both blocking (no polling):
+//!  * reader: blocking `read()` on the PTY master; keeps any incomplete UTF-8
+//!    sequence at the end of a read and prepends it to the next one.
+//!  * batcher: coalesces chunks so the webview gets at most one message per
+//!    ~8 ms under heavy output (first chunk after a quiet period is sent at once
+//!    for snappy keystroke echo). When the reader ends it reaps the child and
+//!    reports the exit.
+
+use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const FLUSH_INTERVAL: Duration = Duration::from_millis(8);
+const MAX_BATCH: usize = 512 * 1024;
+const READ_BUF: usize = 64 * 1024;
+
+/// Shell snippet run via `$SHELL -l -c`. "$@" are the claude arguments.
+/// Common install locations are appended to PATH as a fallback (login shells
+/// don't read ~/.zshrc, where some installers add ~/.local/bin).
+const LAUNCHER: &str = r#"PATH="$PATH:$HOME/.local/bin:$HOME/.claude/local:/opt/homebrew/bin:/usr/local/bin"; export PATH
+if command -v claude >/dev/null 2>&1; then
+  claude "$@"
+else
+  printf '\r\n\033[1;31mClaude Code (the `claude` command) was not found on your PATH.\033[0m\r\nInstall it: https://docs.anthropic.com/en/docs/claude-code\r\n\r\n'
+fi
+exec "$CLAUDE_DECK_SHELL" -l"#;
+
+/// Shell used to check for the claude binary (same PATH logic as LAUNCHER).
+pub const CHECK_SCRIPT: &str = r#"PATH="$PATH:$HOME/.local/bin:$HOME/.claude/local:/opt/homebrew/bin:/usr/local/bin"; command -v claude"#;
+
+/// The user's login shell, and a POSIX-compatible shell to run the launcher with.
+pub fn shells() -> (String, String) {
+    let user = std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.is_empty() && Path::new(s).is_file())
+        .unwrap_or_else(|| "/bin/zsh".to_string());
+    let base = Path::new(&user)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let launcher = if matches!(base, "zsh" | "bash" | "sh" | "ksh" | "dash") {
+        user.clone()
+    } else {
+        "/bin/zsh".to_string()
+    };
+    (user, launcher)
+}
+
+pub struct SpawnOpts<'a> {
+    pub cwd: &'a Path,
+    pub claude_args: &'a [String],
+    pub env: &'a [(String, String)],
+}
+
+pub fn build_command(opts: &SpawnOpts) -> CommandBuilder {
+    let (user_shell, launcher) = shells();
+    let mut cmd = CommandBuilder::new(&launcher);
+    cmd.args(["-l", "-c", LAUNCHER, "claude-deck"]);
+    cmd.args(opts.claude_args);
+    cmd.cwd(opts.cwd);
+    for k in [
+        "TMUX",
+        "TMUX_PANE",
+        "CLAUDECODE",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "ITERM_SESSION_ID",
+        "TERM_SESSION_ID",
+    ] {
+        cmd.env_remove(k);
+    }
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    cmd.env("TERM_PROGRAM", "ClaudeDeck");
+    cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
+    cmd.env("CLAUDE_NO_TMUX", "1");
+    cmd.env("CLAUDE_DECK_SHELL", &user_shell);
+    cmd.env("SHELL", &user_shell);
+    if std::env::var("LANG").map(|v| v.is_empty()).unwrap_or(true) {
+        cmd.env("LANG", "en_US.UTF-8");
+    }
+    for (k, v) in opts.env {
+        cmd.env(k, v);
+    }
+    cmd
+}
+
+/// Length of the prefix of `buf` that does not end in an incomplete UTF-8
+/// sequence. Invalid bytes are passed through (only a *possibly valid*
+/// truncated tail is held back).
+pub fn utf8_complete_len(buf: &[u8]) -> usize {
+    let n = buf.len();
+    // Look back at most 3 bytes for a lead byte.
+    for back in 1..=n.min(3) {
+        let b = buf[n - back];
+        if b & 0b1100_0000 == 0b1000_0000 {
+            continue; // continuation byte, keep looking for the lead
+        }
+        let need = if b & 0b1000_0000 == 0 {
+            1
+        } else if b & 0b1110_0000 == 0b1100_0000 {
+            2
+        } else if b & 0b1111_0000 == 0b1110_0000 {
+            3
+        } else if b & 0b1111_1000 == 0b1111_0000 {
+            4
+        } else {
+            return n; // invalid lead byte: don't hold anything back
+        };
+        return if back < need { n - back } else { n };
+    }
+    n
+}
+
+struct Session {
+    gen: u64,
+    pid: Option<i32>,
+    master: Box<dyn MasterPty + Send>,
+    /// Input goes through a dedicated writer thread so a full PTY buffer
+    /// (e.g. a huge paste) never blocks the caller.
+    input: mpsc::Sender<Vec<u8>>,
+    killer: Box<dyn ChildKiller + Send + Sync>,
+}
+
+#[derive(Default)]
+pub struct PtyManager {
+    sessions: Mutex<HashMap<String, Session>>,
+    gen: AtomicU64,
+}
+
+impl PtyManager {
+    pub fn spawn<D, E>(
+        self: &Arc<Self>,
+        chat_id: &str,
+        cmd: CommandBuilder,
+        cols: u16,
+        rows: u16,
+        on_data: D,
+        on_exit: E,
+    ) -> Result<(), String>
+    where
+        D: Fn(Vec<u8>) + Send + 'static,
+        E: FnOnce(Option<u32>) + Send + 'static,
+    {
+        if self.sessions.lock().unwrap().contains_key(chat_id) {
+            return Err("chat is already running".into());
+        }
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: rows.max(2),
+                cols: cols.max(10),
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| format!("openpty: {e}"))?;
+        let mut child = pair
+            .slave
+            .spawn_command(cmd)
+            .map_err(|e| format!("spawn: {e}"))?;
+        drop(pair.slave);
+        let pid = child.process_id().map(|p| p as i32);
+        let killer = child.clone_killer();
+        let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
+        let mut writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+        let (input, input_rx) = mpsc::channel::<Vec<u8>>();
+        std::thread::Builder::new()
+            .name(format!("pty-write-{chat_id}"))
+            .spawn(move || {
+                for data in input_rx {
+                    if writer
+                        .write_all(&data)
+                        .and_then(|_| writer.flush())
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        let gen = self.gen.fetch_add(1, Ordering::Relaxed);
+        self.sessions.lock().unwrap().insert(
+            chat_id.to_string(),
+            Session {
+                gen,
+                pid,
+                master: pair.master,
+                input,
+                killer,
+            },
+        );
+
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        std::thread::Builder::new()
+            .name(format!("pty-read-{chat_id}"))
+            .spawn(move || {
+                let mut buf = vec![0u8; READ_BUF];
+                let mut carry: Vec<u8> = Vec::new();
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let mut data = std::mem::take(&mut carry);
+                            data.extend_from_slice(&buf[..n]);
+                            let ok = utf8_complete_len(&data);
+                            carry = data.split_off(ok);
+                            if !data.is_empty() && tx.send(data).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                if !carry.is_empty() {
+                    let _ = tx.send(carry);
+                }
+            })
+            .map_err(|e| e.to_string())?;
+
+        let mgr = Arc::clone(self);
+        let chat = chat_id.to_string();
+        std::thread::Builder::new()
+            .name(format!("pty-batch-{chat_id}"))
+            .spawn(move || {
+                let mut last_flush = Instant::now() - FLUSH_INTERVAL;
+                let mut buf: Vec<u8> = Vec::new();
+                'outer: while let Ok(first) = rx.recv() {
+                    buf.extend_from_slice(&first);
+                    let deadline = last_flush + FLUSH_INTERVAL;
+                    let mut disconnected = false;
+                    loop {
+                        // Grab anything already queued without waiting.
+                        match rx.try_recv() {
+                            Ok(more) => {
+                                buf.extend_from_slice(&more);
+                                if buf.len() >= MAX_BATCH {
+                                    break;
+                                }
+                                continue;
+                            }
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                disconnected = true;
+                                break;
+                            }
+                            Err(mpsc::TryRecvError::Empty) => {}
+                        }
+                        let now = Instant::now();
+                        if now >= deadline || buf.len() >= MAX_BATCH {
+                            break;
+                        }
+                        match rx.recv_timeout(deadline - now) {
+                            Ok(more) => buf.extend_from_slice(&more),
+                            Err(RecvTimeoutError::Timeout) => break,
+                            Err(RecvTimeoutError::Disconnected) => {
+                                disconnected = true;
+                                break;
+                            }
+                        }
+                    }
+                    on_data(std::mem::take(&mut buf));
+                    last_flush = Instant::now();
+                    if disconnected {
+                        break 'outer;
+                    }
+                }
+                let code = child.wait().ok().map(|s| s.exit_code());
+                {
+                    let mut map = mgr.sessions.lock().unwrap();
+                    if map.get(&chat).is_some_and(|s| s.gen == gen) {
+                        map.remove(&chat);
+                    }
+                }
+                on_exit(code);
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn write(&self, chat_id: &str, data: &[u8]) -> Result<(), String> {
+        let map = self.sessions.lock().unwrap();
+        let s = map.get(chat_id).ok_or("no such chat")?;
+        s.input
+            .send(data.to_vec())
+            .map_err(|_| "chat input closed".to_string())
+    }
+
+    pub fn resize(&self, chat_id: &str, cols: u16, rows: u16) -> Result<(), String> {
+        let map = self.sessions.lock().unwrap();
+        let s = map.get(chat_id).ok_or("no such chat")?;
+        s.master
+            .resize(PtySize {
+                rows: rows.max(2),
+                cols: cols.max(10),
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    /// SIGHUP the chat's process group now, SIGKILL it 2 s later if still alive.
+    pub fn kill(&self, chat_id: &str) {
+        let s = self.sessions.lock().unwrap().remove(chat_id);
+        if let Some(mut s) = s {
+            match s.pid {
+                Some(pid) if pid > 0 => {
+                    signal_group(pid, libc::SIGHUP);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(2));
+                        signal_group(pid, libc::SIGKILL);
+                    });
+                }
+                _ => {
+                    let _ = s.killer.kill();
+                }
+            }
+            drop(s); // closes the master: the reader sees EOF
+        }
+    }
+
+    /// Kill every session (app shutdown). Blocks for at most ~300 ms.
+    pub fn kill_all(&self) {
+        let sessions: Vec<Session> = self
+            .sessions
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, s)| s)
+            .collect();
+        let pids: Vec<i32> = sessions
+            .iter()
+            .filter_map(|s| s.pid)
+            .filter(|p| *p > 0)
+            .collect();
+        for p in &pids {
+            signal_group(*p, libc::SIGHUP);
+        }
+        drop(sessions);
+        if !pids.is_empty() {
+            std::thread::sleep(Duration::from_millis(300));
+            for p in &pids {
+                signal_group(*p, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+/// The child is a session leader (portable-pty calls setsid), so pid == pgid.
+fn signal_group(pid: i32, sig: i32) {
+    // SAFETY: plain syscalls; failure (ESRCH) is fine.
+    unsafe {
+        if libc::killpg(pid, sig) != 0 {
+            libc::kill(pid, sig);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf8_boundaries() {
+        assert_eq!(utf8_complete_len(b"abc"), 3);
+        assert_eq!(utf8_complete_len(b""), 0);
+        let e = "é".as_bytes(); // 2 bytes
+        assert_eq!(utf8_complete_len(&[b'a', e[0]]), 1);
+        assert_eq!(utf8_complete_len(&[b'a', e[0], e[1]]), 3);
+        let emoji = "🦀".as_bytes(); // 4 bytes
+        for cut in 1..4 {
+            let mut v = b"x".to_vec();
+            v.extend_from_slice(&emoji[..cut]);
+            assert_eq!(utf8_complete_len(&v), 1, "cut {cut}");
+        }
+        let mut v = b"x".to_vec();
+        v.extend_from_slice(emoji);
+        assert_eq!(utf8_complete_len(&v), 5);
+        let cjk = "中".as_bytes();
+        assert_eq!(utf8_complete_len(&cjk[..2]), 0);
+        // invalid bytes are passed through
+        assert_eq!(utf8_complete_len(&[0xff]), 1);
+        assert_eq!(utf8_complete_len(&[0x80, 0x80, 0x80, 0x80]), 4);
+    }
+
+    #[test]
+    fn spawn_streams_utf8_and_reports_exit() {
+        let mgr = Arc::new(PtyManager::default());
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        // Emit multibyte chars split across separate writes.
+        cmd.args([
+            "-c",
+            r"printf '\360\237'; sleep 0.05; printf '\246\200 ok\n'; exit 3",
+        ]);
+        let out = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let o = out.clone();
+        let (tx, rx) = mpsc::channel();
+        mgr.spawn(
+            "t1",
+            cmd,
+            80,
+            24,
+            move |d| {
+                assert!(std::str::from_utf8(&d).is_ok(), "chunk split mid-char");
+                o.lock().unwrap().extend(d);
+            },
+            move |code| {
+                tx.send(code).unwrap();
+            },
+        )
+        .unwrap();
+        let code = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(code, Some(3));
+        let s = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+        assert!(s.contains("🦀 ok"), "{s:?}");
+        assert!(mgr.sessions.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn kill_terminates_group() {
+        let mgr = Arc::new(PtyManager::default());
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.args(["-c", "sleep 30 & sleep 30"]);
+        let (tx, rx) = mpsc::channel();
+        mgr.spawn(
+            "t2",
+            cmd,
+            80,
+            24,
+            |_| {},
+            move |c| {
+                tx.send(c).unwrap();
+            },
+        )
+        .unwrap();
+        mgr.resize("t2", 100, 30).unwrap();
+        mgr.write("t2", b"x").unwrap();
+        mgr.kill("t2");
+        assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
+    }
+
+    #[test]
+    fn launcher_runs_args_through_login_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = build_command(&SpawnOpts {
+            cwd: dir.path(),
+            claude_args: &["--session-id".into(), "abc".into()],
+            env: &[("CLAUDE_DECK_CHAT".into(), "c1".into())],
+        });
+        let argv: Vec<String> = cmd
+            .get_argv()
+            .iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(&argv[1..3], &["-l", "-c"]);
+        assert_eq!(&argv[4..], &["claude-deck", "--session-id", "abc"]);
+        assert_eq!(cmd.get_env("TERM_PROGRAM").unwrap(), "ClaudeDeck");
+        assert_eq!(cmd.get_env("CLAUDE_DECK_CHAT").unwrap(), "c1");
+        assert!(cmd.get_env("TMUX").is_none());
+    }
+}
