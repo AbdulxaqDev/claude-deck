@@ -34,6 +34,10 @@ terminal tabs.
 - **Proper terminal**: xterm.js with WebGL rendering (canvas fallback), truecolor,
   Unicode 11 widths, UTF-8-safe streaming, coalesced output and debounced PTY resize.
   Cmd+C / Cmd+V work, Cmd-click opens links, and Shift+Enter inserts a newline.
+- **Chats running in other terminals**: a Claude Code session of the project that is running
+  in iTerm, Terminal, VS Code, tmux and so on appears under CHATS with a tag such as `iTerm`.
+  Click it for a read-only live view of the conversation, or **Take over** to continue it
+  inside Claude Deck.
 - **Restart in place**: when the process in a chat exits, press Enter and it resumes the
   same session.
 - **Clean shutdown**: quitting kills every chat's process group.
@@ -45,11 +49,23 @@ terminal tabs.
 Download the latest `.dmg` from the [Releases](../../releases) page. The build is
 universal (Apple Silicon + Intel).
 
-The app is **not signed or notarized**. On first launch, either right-click the app and
-choose **Open**, or run:
+The app is **not notarized** by Apple. The first time you open it, **right-click (or
+Control-click) the app in Finder and choose Open**, then confirm. macOS remembers the
+choice. On recent macOS versions you may instead have to allow it under **System Settings
+→ Privacy & Security → Open Anyway**.
+
+Removing the quarantine flag (`xattr -dr com.apple.quarantine "/Applications/Claude
+Deck.app"`) also works, but it switches off Gatekeeper's check for that app. Only do this
+as a last resort, and only after verifying your download (below).
+
+### Verify your download
+
+Each release includes a `SHA256SUMS.txt` and a GitHub build-provenance attestation. Use
+them to confirm that the file came from this repository's release workflow:
 
 ```sh
-xattr -dr com.apple.quarantine "/Applications/Claude Deck.app"
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+gh attestation verify "Claude Deck_0.1.2_universal.dmg" --repo AbdulxaqDev/claude-deck
 ```
 
 You also need [Claude Code](https://docs.anthropic.com/en/docs/claude-code) installed so
@@ -65,6 +81,36 @@ git clone https://github.com/AbdulxaqDev/claude-deck.git && cd claude-deck
 npm ci
 npm run tauri dev          # run in development
 npm run tauri build        # release build → src-tauri/target/release/bundle/macos/Claude Deck.app (+ .dmg)
+```
+
+## Updates
+
+Claude Deck updates itself from [GitHub Releases](../../releases):
+
+- It checks 5 seconds after launch and then every 6 hours. Automatic checks fail silently
+  when you're offline. You can also choose **Claude Deck → Check for Updates…** at any time.
+- When a new version is out, a banner at the bottom of the sidebar shows **Update vX.Y.Z
+  available** with **Restart to update** and **Later**.
+- Restarting downloads the update with a progress bar and installs it. If chats are still
+  running, you're asked to confirm first, because restarting stops them (they can be
+  resumed from History). Then the app relaunches.
+- Updates are signed: the app checks every download against the public key in
+  `src-tauri/tauri.conf.json` before installing it.
+
+You only need to download the `.dmg` once.
+
+**Maintainers:** releases are built by `.github/workflows/release.yml` when you push a `v*`
+tag. It needs two repository secrets, `TAURI_SIGNING_PRIVATE_KEY` (the contents of the
+private key file) and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. Bump the version in
+`package.json`, `src-tauri/Cargo.toml` and `src-tauri/tauri.conf.json` before tagging. The workflow runs in the `release` environment
+(add required reviewers there) and creates a **draft** release, which also gets `SHA256SUMS.txt`
+and a provenance attestation. Users only receive the update once you publish the draft.
+Local signed build:
+
+```sh
+TAURI_SIGNING_PRIVATE_KEY="$(cat ~/.tauri/claude-deck.key)" \
+TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$(cat ~/.tauri/claude-deck.key.password)" \
+npm run tauri build
 ```
 
 ## Usage
@@ -89,6 +135,34 @@ npm run tauri build        # release build → src-tauri/target/release/bundle/m
 | ⌘-click | Open link |
 | Double-click a chat | Rename |
 | Enter (in an exited chat) | Restart and resume the session |
+
+## Chats running in other terminals
+
+When a Claude Code session of the current project is running outside Claude Deck, it shows up
+under **CHATS** with a tag naming the terminal it runs in (`iTerm`, `Terminal`, `VS Code`,
+`tmux`, `Warp`, … or `external`).
+
+- **Detection** comes from the process table, read directly from the kernel (libproc). A
+  `claude` process counts when its working folder is the project folder, unless Claude Deck
+  started it. If its command line names a session (`--resume <id>` or `--session-id <id>`),
+  that's an exact match. Otherwise it's matched to the most recently written transcript
+  that was modified after the process started or within the last 2 minutes, one transcript
+  per process. The terminal name comes from the process's `TERM_PROGRAM` (or `TMUX`).
+- **When the list updates**: on filesystem events in the project's transcript folder, when
+  the window gets focus, and every 5 s while the window is focused (process list only).
+- **Status icon**: a spinner while the transcript is being written or Claude is in the
+  middle of a turn, otherwise a dim dot.
+- **Live view (read-only)** shows the transcript as a conversation: your prompts, Claude's
+  replies (basic Markdown), and tool calls as one-line summaries that you click to expand
+  their output. Thinking is hidden. The view follows new writes to the `.jsonl` as they
+  happen; when you've scrolled up, a **Jump to latest** button appears instead. Large
+  transcripts start from their last 4 MB.
+- **Take over** asks for confirmation, sends SIGTERM to that `claude` process, waits up to
+  3 s for it to exit, and then resumes the same session in a normal Claude Deck chat
+  (`claude --resume <id>`). The other terminal window stays open, back at its shell
+  prompt.
+- Clicking a **History** entry that's live elsewhere opens the live view. It never starts a
+  second copy of the session.
 
 ## How status icons work
 
@@ -184,6 +258,9 @@ Deck take priority. Sessions that are already open as chats are hidden from Hist
 │ history.rs    ~/.claude/projects/<encoded>/*.jsonl titles (head/tail read,  │
 │               cache) + notify (FSEvents) watcher, throttled to ≤1 event/2 s │
 │ hooks.rs      opt-in merge/unmerge of hooks in ~/.claude/settings.json      │
+│ external.rs   libproc scan for claude processes in other terminals +        │
+│               session attribution; SIGTERM on "Take over"                   │
+│ transcript.rs incremental .jsonl tailing → view model for the live view     │
 │ projects.rs   recent projects + chat names (app data dir state.json)        │
 └─────────────────────────────────────────────────────────────────────────────┘
    each chat: $SHELL -l -c 'claude <args>; exec $SHELL -l'   (cwd = project)
@@ -191,8 +268,39 @@ Deck take priority. Sessions that are already open as chats are hidden from Hist
         CLAUDE_NO_TMUX=1 CLAUDE_DECK_SOCK=… CLAUDE_DECK_CHAT=…
 ```
 
-There are no polling loops: PTY I/O uses blocking reads, status updates come in over the
-socket, and history refreshes on filesystem events and window focus.
+There are no busy loops. PTY I/O uses blocking reads, status updates come in over the socket,
+and history and live views refresh on filesystem events. The only timer is the 5 s
+process-list check for external sessions, and it runs only while the window is focused.
+
+## Security
+
+What Claude Deck can do on your Mac, and where it writes:
+
+- **Runs processes:** your login shell, which runs `claude` in a project folder you picked
+  in the native folder dialog. The arguments are built in Rust and limited to
+  `--session-id=<uuid>` or `--resume=<uuid>`. The web UI can't pass other flags or
+  choose other folders.
+- **Reads:** transcripts under `~/.claude/projects` (history and live view), and the
+  process table for your own user. For other `claude` processes it reads only the working
+  folder, the arguments, and four environment variables (`TERM_PROGRAM`, `TMUX`,
+  `CLAUDE_DECK_CHAT` and `CLAUDE_DECK_SOCK`). Everything else in another process's
+  environment is discarded.
+- **Stops processes:** its own chats, and an external `claude` process only after you
+  confirm **Take over**. It checks the PID and start time again right before signalling.
+- **Writes:**
+  - `~/Library/Application Support/io.github.claudedeck/state.json` (0600)
+  - `~/.claude-deck/` (0700): the hook helper and the status socket
+  - `~/.claude/settings.json`, only when you enable status icons. This uses a one-time
+    0600 backup, an atomic replace that keeps the file's mode (and a symlink, if it is
+    one), and leaves other hooks untouched. **Disable** removes exactly the entries Deck
+    added.
+- **Network:** none, except the update check (GitHub Releases over HTTPS). Updates are
+  installed only if they're signed with the project's key, including the signed version
+  number.
+- **Web UI:** Tauri capabilities are least-privilege: http(s) links only, no file-system
+  or shell access from the webview, and a frozen JavaScript prototype.
+
+Report vulnerabilities privately; see [SECURITY.md](SECURITY.md).
 
 ## FAQ
 
@@ -221,7 +329,7 @@ portable, but this hasn't been tested on other platforms.
 - Search in terminal and in history
 - Drag to reorder chats; pin projects
 - Notifications when a background chat needs input
-- Signed and notarized builds; Linux support
+- Notarized builds; Linux support
 
 ## Contributing
 

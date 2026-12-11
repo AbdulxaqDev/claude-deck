@@ -66,6 +66,9 @@ impl HistoryCache {
                     return None;
                 }
                 let id = path.file_stem()?.to_str()?.to_string();
+                if !crate::validate::is_uuid(&id) {
+                    return None; // only real session files (<uuid>.jsonl)
+                }
                 let md = e.metadata().ok()?;
                 if !md.is_file() {
                     return None;
@@ -105,6 +108,24 @@ impl HistoryCache {
             }
         }
         out
+    }
+}
+
+impl HistoryCache {
+    /// Cached title of one transcript file.
+    pub fn title_for(&self, path: &Path) -> Option<String> {
+        let md = std::fs::metadata(path).ok()?;
+        let mtime = md.modified().unwrap_or(UNIX_EPOCH);
+        let size = md.len();
+        let mut cache = self.entries.lock().unwrap();
+        match cache.get(path) {
+            Some((m, s, t)) if *m == mtime && *s == size => t.clone(),
+            _ => {
+                let t = read_title(path, size);
+                cache.insert(path.to_path_buf(), (mtime, size, t.clone()));
+                t
+            }
+        }
     }
 }
 
@@ -370,25 +391,38 @@ mod tests {
         let proj = "/tmp/some project";
         let dir = project_sessions_dir(root.path(), proj);
         std::fs::create_dir_all(&dir).unwrap();
-        write(&dir, "aaa.jsonl", &[user("old one")]);
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        write(&dir, "bbb.jsonl", &[user("new one")]);
         write(
             &dir,
-            "ccc.jsonl",
+            "aaaaaaaa-0000-4000-8000-000000000001.jsonl",
+            &[user("old one")],
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write(
+            &dir,
+            "bbbbbbbb-0000-4000-8000-000000000002.jsonl",
+            &[user("new one")],
+        );
+        write(
+            &dir,
+            "cccccccc-0000-4000-8000-000000000003.jsonl",
             &[r#"{"type":"user","isMeta":true,"message":{"content":"x"}}"#.into()],
         );
         write(&dir, "notes.txt", &["ignored".into()]);
+        write(&dir, "not-a-uuid.jsonl", &[user("ignored too")]);
         let cache = HistoryCache::default();
         let none = HashSet::new();
         let all = cache.list(root.path(), proj, &none, 30);
         let titles: Vec<_> = all.iter().map(|s| s.title.as_str()).collect();
         assert_eq!(titles, vec!["new one", "old one"]);
-        assert_eq!(all[0].session_id, "bbb");
-        let ex: HashSet<String> = ["bbb".to_string()].into();
+        assert_eq!(all[0].session_id, "bbbbbbbb-0000-4000-8000-000000000002");
+        let ex: HashSet<String> = ["bbbbbbbb-0000-4000-8000-000000000002".to_string()].into();
         assert_eq!(cache.list(root.path(), proj, &ex, 30).len(), 1);
         assert_eq!(cache.list(root.path(), proj, &none, 1).len(), 1);
-        assert!(session_exists(root.path(), proj, "aaa"));
+        assert!(session_exists(
+            root.path(),
+            proj,
+            "aaaaaaaa-0000-4000-8000-000000000001"
+        ));
         assert!(!session_exists(root.path(), proj, "zzz"));
         assert!(!session_exists(root.path(), proj, "../x"));
     }

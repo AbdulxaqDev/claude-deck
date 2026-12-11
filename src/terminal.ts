@@ -37,6 +37,15 @@ export const THEME: ITheme = {
 const MAX_GL = 6;
 const glLru: ChatTerminal[] = [];
 
+export function isWebUrl(uri: string): boolean {
+  try {
+    const u = new URL(uri);
+    return u.protocol === "https:" || u.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
 export interface TerminalHooks {
   onInput(data: string, binary: boolean): void;
   onResize(cols: number, rows: number): void;
@@ -74,11 +83,13 @@ export class ChatTerminal {
     const uni = new Unicode11Addon();
     this.term.loadAddon(uni);
     this.term.unicode.activeVersion = "11";
-    this.term.loadAddon(
-      new WebLinksAddon((ev, uri) => {
-        if (ev.metaKey) hooks.openLink(uri); // Cmd+click, like iTerm
-      }),
-    );
+    // Links open only on Cmd+click, and only http(s) — never file:, javascript:, …
+    const openSafe = (ev: MouseEvent, uri: string) => {
+      if (ev.metaKey && isWebUrl(uri)) hooks.openLink(uri);
+    };
+    this.term.loadAddon(new WebLinksAddon(openSafe));
+    // OSC 8 hyperlinks printed by programs.
+    this.term.options.linkHandler = { activate: openSafe, allowNonHttpProtocols: false };
     this.term.attachCustomKeyEventHandler((e) => this.handleKey(e));
     this.term.onData((d) => hooks.onInput(d, false));
     this.term.onBinary((d) => hooks.onInput(d, true));

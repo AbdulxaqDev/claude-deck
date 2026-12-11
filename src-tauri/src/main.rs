@@ -1,11 +1,15 @@
 // Prevents an additional console window on Windows in release; harmless on macOS.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod external;
+mod fsutil;
 mod history;
 mod hooks;
 mod projects;
 mod pty;
 mod state_sock;
+mod transcript;
+mod validate;
 
 use history::{HistoryCache, SessionInfo};
 use notify::{RecursiveMode, Watcher};
@@ -21,17 +25,208 @@ use tauri::menu::{MenuBuilder, MenuItem, SubmenuBuilder};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 
 const HISTORY_CAP: usize = 30;
+const STATUS_TAIL: u64 = 64 * 1024;
+
+/// Open live views. The map lock is only held to look tails up; file IO
+/// happens with just the individual tail locked, on the `live-tail` thread.
+type LiveViews = Arc<Mutex<HashMap<String, Arc<Mutex<transcript::LiveTail>>>>>;
+
+/// The canonical project path, if `project` is in the recent-projects list.
+fn allowed_project(st: &AppState, project: &str) -> Result<PathBuf, String> {
+    let recent = st.projects.recent();
+    validate::allowed_project(project, recent.iter().map(|p| p.path.as_str()))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExternalSession {
+    session_id: String,
+    pid: i32,
+    /// Process start time (unix seconds); re-checked before "Take over".
+    start: u64,
+    terminal: String,
+    exact: bool,
+    title: String,
+    mtime_ms: u64,
+    status: String,
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Claude Code processes of `project` that were not started by this app.
+fn external_procs(st: &AppState, canon: &Path) -> Vec<external::ProcInfo> {
+    let own: HashSet<i32> = st.pty.pids().into_iter().collect();
+    let sock = st.sock_path.display().to_string();
+    external::claude_processes()
+        .into_iter()
+        .filter(|p| p.cwd.as_deref() == Some(canon))
+        .filter(|p| !own.contains(&p.pgid) && p.env_var("CLAUDE_DECK_SOCK") != Some(sock.as_str()))
+        .collect()
+}
+
+#[tauri::command]
+async fn external_scan(
+    app: AppHandle,
+    project: String,
+    exclude: Vec<String>,
+) -> Vec<ExternalSession> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        let Ok(canon) = allowed_project(&st, &project) else {
+            return vec![];
+        };
+        let procs = external_procs(&st, &canon);
+        if procs.is_empty() {
+            return vec![];
+        }
+        let exclude: HashSet<String> = exclude.into_iter().collect();
+        let dir = history::project_sessions_dir(&st.claude_projects, &project);
+        let mut files = Vec::new();
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = e.path();
+            if path.extension().and_then(|x| x.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Some(id) = path
+                .file_stem()
+                .and_then(|x| x.to_str())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            if !validate::is_uuid(&id) || exclude.contains(&id) {
+                continue;
+            }
+            let Some(mtime) = e.metadata().ok().and_then(|m| m.modified().ok()) else {
+                continue;
+            };
+            let secs = mtime
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            files.push(external::SessionFile { id, mtime: secs });
+        }
+        let now = unix_now();
+        let names = st.projects.chat_names();
+        external::attribute(&procs, &files, &exclude, now)
+            .into_iter()
+            .map(|a| {
+                let path = dir.join(format!("{}.jsonl", a.session_id));
+                let mtime = files
+                    .iter()
+                    .find(|f| f.id == a.session_id)
+                    .map(|f| f.mtime)
+                    .unwrap_or(now);
+                let lines = transcript::tail_lines(&path, STATUS_TAIL);
+                let title = names
+                    .get(&a.session_id)
+                    .cloned()
+                    .or_else(|| st.history.title_for(&path))
+                    .unwrap_or_else(|| "Untitled session".into());
+                ExternalSession {
+                    status: transcript::derive_status(&lines, now.saturating_sub(mtime)).into(),
+                    session_id: a.session_id,
+                    pid: a.pid,
+                    start: procs
+                        .iter()
+                        .find(|p| p.pid == a.pid)
+                        .map(|p| p.start)
+                        .unwrap_or(0),
+                    terminal: a.terminal,
+                    exact: a.exact,
+                    title,
+                    mtime_ms: mtime * 1000,
+                }
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn live_open(
+    app: AppHandle,
+    view_id: String,
+    project: String,
+    session_id: String,
+    on_update: Channel<transcript::LiveUpdate>,
+) -> Result<(), String> {
+    validate::require_uuid(&session_id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        let path = history::project_sessions_dir(&st.claude_projects, &project)
+            .join(format!("{session_id}.jsonl"));
+        let tail = transcript::LiveTail::open(
+            path,
+            Box::new(move |u| {
+                let _ = on_update.send(u);
+            }),
+        )
+        .map_err(|e| format!("cannot open transcript: {e}"))?;
+        st.live
+            .lock()
+            .unwrap()
+            .insert(view_id, Arc::new(Mutex::new(tail)));
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn live_close(st: State<AppState>, view_id: String) {
+    st.live.lock().unwrap().remove(&view_id);
+}
+
+/// Stop an external Claude Code process (after the user confirmed), so the
+/// session can be resumed here. Re-verifies, right before signalling, that the
+/// pid is still a claude process of this project with the start time the user saw.
+#[tauri::command]
+async fn external_terminate(
+    app: AppHandle,
+    pid: i32,
+    start: u64,
+    project: String,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        let canon = allowed_project(&st, &project)?;
+        let current = external_procs(&st, &canon).into_iter().find(|p| p.pid == pid);
+        let any = external::proc_info(pid);
+        if !external::takeover_decision(current.as_ref(), any.as_ref(), start)? {
+            return Ok(()); // already gone
+        }
+        if external::terminate(pid, Duration::from_secs(3)) {
+            Ok(())
+        } else {
+            Err(format!(
+                "process {pid} did not exit within 3 seconds; close it in its terminal and try again"
+            ))
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
 
 struct AppState {
     home: PathBuf,
     claude_projects: PathBuf,
     sock_path: PathBuf,
     sock_ok: bool,
+    sock_error: Option<String>,
     pty: Arc<pty::PtyManager>,
     projects: Projects,
     history: HistoryCache,
     /// Encoded dir name of the project whose history the UI shows.
     watched: Arc<Mutex<Option<String>>>,
+    /// Open read-only live views, keyed by view id.
+    live: LiveViews,
     _watcher: Mutex<Option<notify::RecommendedWatcher>>,
 }
 
@@ -55,6 +250,7 @@ struct AppInfo {
     home: String,
     version: String,
     status_socket: bool,
+    status_socket_error: Option<String>,
     hooks_prompt_dismissed: bool,
 }
 
@@ -71,6 +267,7 @@ fn app_info(st: State<AppState>) -> AppInfo {
         home: st.home.display().to_string(),
         version: env!("CARGO_PKG_VERSION").into(),
         status_socket: st.sock_ok,
+        status_socket_error: st.sock_error.clone(),
         hooks_prompt_dismissed: st.projects.hooks_prompt_dismissed(),
     }
 }
@@ -117,10 +314,35 @@ fn projects_list(st: State<AppState>) -> Vec<RecentProject> {
 
 #[tauri::command]
 fn project_touch(st: State<AppState>, path: String) -> Result<Vec<RecentProject>, String> {
-    if !Path::new(&path).is_dir() {
-        return Err(format!("{path} is not a folder"));
-    }
+    // Only folders already in the list (reorders it); new folders come from
+    // the native picker in `project_pick`, never from a path the webview names.
+    allowed_project(&st, &path)?;
     Ok(st.projects.touch(&path))
+}
+
+/// Show the native folder picker and add the chosen folder to recent projects.
+#[tauri::command]
+async fn project_pick(app: AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let picked = tauri::async_runtime::spawn_blocking({
+        let app = app.clone();
+        move || {
+            app.dialog()
+                .file()
+                .set_title("Open project folder")
+                .blocking_pick_folder()
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(fp) = picked else { return Ok(None) };
+    let path = fp.into_path().map_err(|e| e.to_string())?;
+    if !path.is_dir() {
+        return Err(format!("{} is not a folder", path.display()));
+    }
+    let path = path.to_string_lossy().into_owned();
+    app.state::<AppState>().projects.touch(&path);
+    Ok(Some(path))
 }
 
 #[tauri::command]
@@ -134,8 +356,11 @@ fn chat_names(st: State<AppState>) -> HashMap<String, String> {
 }
 
 #[tauri::command]
-fn set_chat_name(st: State<AppState>, session_id: String, name: String) {
+fn set_chat_name(st: State<AppState>, session_id: String, name: String) -> Result<(), String> {
+    validate::require_uuid(&session_id)?;
+    let name: String = name.chars().filter(|c| !c.is_control()).take(200).collect();
     st.projects.set_chat_name(&session_id, &name);
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -145,15 +370,14 @@ fn pty_spawn(
     st: State<AppState>,
     chat_id: String,
     cwd: String,
-    args: Vec<String>,
+    launch: pty::Launch,
     cols: u16,
     rows: u16,
     on_data: Channel<InvokeResponseBody>,
 ) -> Result<(), String> {
-    let cwd = PathBuf::from(cwd);
-    if !cwd.is_dir() {
-        return Err(format!("project folder does not exist: {}", cwd.display()));
-    }
+    validate::require_chat_id(&chat_id)?;
+    let args = launch.claude_args()?;
+    let cwd = allowed_project(&st, &cwd)?;
     let mut env = vec![("CLAUDE_DECK_CHAT".to_string(), chat_id.clone())];
     if st.sock_ok {
         env.push((
@@ -208,6 +432,11 @@ fn pty_resize(st: State<AppState>, chat_id: String, cols: u16, rows: u16) -> Res
 }
 
 #[tauri::command]
+fn pty_kill_all(st: State<AppState>) {
+    st.pty.kill_all();
+}
+
+#[tauri::command]
 fn pty_kill(st: State<AppState>, chat_id: String) {
     st.pty.kill(&chat_id);
 }
@@ -239,7 +468,8 @@ fn history_watch(st: State<AppState>, project: Option<String>) {
 
 #[tauri::command]
 fn session_exists(st: State<AppState>, project: String, session_id: String) -> bool {
-    history::session_exists(&st.claude_projects, &project, &session_id)
+    validate::is_uuid(&session_id)
+        && history::session_exists(&st.claude_projects, &project, &session_id)
 }
 
 #[tauri::command]
@@ -277,14 +507,41 @@ fn start_history_watcher(
     app: &AppHandle,
     root: &Path,
     watched: Arc<Mutex<Option<String>>>,
+    live: LiveViews,
 ) -> Option<notify::RecommendedWatcher> {
     if !root.is_dir() {
         return None;
     }
     let (tx, rx) = mpsc::channel::<()>();
+    let (tail_tx, tail_rx) = mpsc::channel::<Vec<PathBuf>>();
+    std::thread::Builder::new()
+        .name("live-tail".into())
+        .spawn(move || {
+            while let Ok(mut paths) = tail_rx.recv() {
+                // Coalesce bursts of events.
+                while let Ok(more) = tail_rx.try_recv() {
+                    paths.extend(more);
+                }
+                let tails: Vec<_> = live
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .filter(|t| t.lock().map(|t| paths.contains(&t.path)).unwrap_or(false))
+                    .cloned()
+                    .collect();
+                for t in tails {
+                    if let Ok(mut t) = t.lock() {
+                        t.poll();
+                    }
+                }
+            }
+        })
+        .ok()?;
     let root_owned = root.to_path_buf();
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         let Ok(ev) = res else { return };
+        // Live views: hand the paths to the tail thread (no IO on this thread).
+        let _ = tail_tx.send(ev.paths.clone());
         let Some(dir) = watched.lock().unwrap().clone() else {
             return;
         };
@@ -327,6 +584,13 @@ fn build_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
         |id: &str, label: &str, accel: &str| MenuItem::with_id(app, id, label, true, Some(accel));
     let app_menu = SubmenuBuilder::new(app, "Claude Deck")
         .about(None)
+        .item(&MenuItem::with_id(
+            app,
+            "check_updates",
+            "Check for Updates…",
+            true,
+            None::<&str>,
+        )?)
         .separator()
         .services()
         .separator()
@@ -374,6 +638,8 @@ fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .setup(|app| {
             let handle = app.handle().clone();
             let home = std::env::var_os("HOME")
@@ -386,30 +652,35 @@ fn main() {
             let claude_projects = home.join(".claude").join("projects");
             let sock_path = state_sock::socket_path(&home);
             let emit_handle = handle.clone();
-            let sock_ok = match state_sock::start(&sock_path, move |chat_id, state| {
-                let _ = emit_handle.emit("chat-state", ChatStateEvent { chat_id, state });
-            }) {
-                Ok(()) => true,
-                Err(e) => {
-                    eprintln!("claude-deck: status socket unavailable: {e}");
-                    false
-                }
-            };
+            let sock_result = fsutil::ensure_private_dir(&hooks::deck_dir(&home)).and_then(|()| {
+                state_sock::start(&sock_path, move |chat_id, state| {
+                    let _ = emit_handle.emit("chat-state", ChatStateEvent { chat_id, state });
+                })
+            });
+            let sock_error = sock_result.err().map(|e| e.to_string());
+            if let Some(e) = &sock_error {
+                eprintln!("claude-deck: status socket unavailable: {e}");
+            }
+            let sock_ok = sock_error.is_none();
             // Keep an already-installed hook helper up to date with this app version.
             if hooks::script_path(&home).is_file() {
                 let _ = hooks::install_script(&home);
             }
             let watched = Arc::new(Mutex::new(None));
-            let watcher = start_history_watcher(&handle, &claude_projects, watched.clone());
+            let live: LiveViews = Arc::default();
+            let watcher =
+                start_history_watcher(&handle, &claude_projects, watched.clone(), live.clone());
             app.manage(AppState {
                 home,
                 claude_projects,
                 sock_path,
                 sock_ok,
+                sock_error,
                 pty: Arc::new(pty::PtyManager::default()),
                 projects: Projects::load(&data_dir),
                 history: HistoryCache::default(),
                 watched,
+                live,
                 _watcher: Mutex::new(watcher),
             });
             let menu = build_menu(&handle)?;
@@ -424,6 +695,7 @@ fn main() {
             check_claude,
             projects_list,
             project_touch,
+            project_pick,
             project_remove,
             chat_names,
             set_chat_name,
@@ -431,6 +703,7 @@ fn main() {
             pty_write,
             pty_resize,
             pty_kill,
+            pty_kill_all,
             history_list,
             history_watch,
             session_exists,
@@ -439,6 +712,10 @@ fn main() {
             hooks_enable,
             hooks_disable,
             set_hooks_prompt_dismissed,
+            external_scan,
+            live_open,
+            live_close,
+            external_terminate,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Claude Deck");

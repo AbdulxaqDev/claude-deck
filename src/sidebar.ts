@@ -2,6 +2,8 @@
 // Rebuilt from a plain model on every change (lists are small). All user text
 // goes through textContent — never innerHTML.
 
+import type { UpdateState } from "./updater";
+
 export type ChatStatus = "running" | "waiting" | "done" | "idle" | null;
 
 export interface RecentProject {
@@ -24,6 +26,8 @@ export interface ChatView {
   unread: boolean;
   exited: boolean;
   active: boolean;
+  /** Set for sessions running in another terminal (e.g. "iTerm"). */
+  tag?: string;
 }
 
 export type Editing = { kind: "new" } | { kind: "rename"; chatId: string } | null;
@@ -39,6 +43,7 @@ export interface SidebarModel {
   draft: string;
   hooks: { enabled: boolean; error: string | null } | null;
   showHooksPrompt: boolean;
+  update: UpdateState;
 }
 
 export interface SidebarActions {
@@ -56,6 +61,8 @@ export interface SidebarActions {
   openHistory(s: SessionInfo): void;
   openHooks(): void;
   dismissHooksPrompt(): void;
+  installUpdate(): void;
+  dismissUpdate(): void;
 }
 
 function h<K extends keyof HTMLElementTagNameMap>(
@@ -162,6 +169,7 @@ export class Sidebar {
 
     // Footer: status-hooks state
     const f = r.appendChild(h("div", "sb-footer"));
+    this.updateBanner(f, m.update);
     if (m.showHooksPrompt && m.hooks && !m.hooks.enabled) {
       const p = f.appendChild(h("div", "sb-prompt"));
       p.appendChild(h("p", undefined, "Show live status icons (working / needs input / done) for each chat?"));
@@ -175,10 +183,51 @@ export class Sidebar {
     const state = !m.hooks ? "off" : m.hooks.error ? "err" : m.hooks.enabled ? "on" : "off";
     row.appendChild(h("span", `dot ${state}`));
     row.appendChild(
-      h("span", "grow", state === "on" ? "Status icons on" : state === "err" ? "Status hooks: error" : "Status icons off"),
+      h("span", "grow", state === "on" ? "Status icons on" : state === "err" ? "Status icons: problem" : "Status icons off"),
     );
+    if (m.hooks?.error) row.title = m.hooks.error;
     const set = row.appendChild(h("button", "link", "Setup"));
     set.onclick = () => this.a.openHooks();
+  }
+
+  private updateBanner(f: HTMLElement, u: UpdateState) {
+    if (u.kind === "none") return;
+    const p = f.appendChild(h("div", "sb-prompt sb-update"));
+    const row = () => p.appendChild(h("div", "row"));
+    switch (u.kind) {
+      case "available": {
+        p.appendChild(h("p", undefined, `Update v${u.version} available`));
+        const r = row();
+        const go = r.appendChild(h("button", "btn primary", "Restart to update"));
+        go.onclick = () => this.a.installUpdate();
+        const later = r.appendChild(h("button", "btn", "Later"));
+        later.onclick = () => this.a.dismissUpdate();
+        break;
+      }
+      case "downloading": {
+        p.appendChild(h("p", undefined, `Downloading v${u.version}${u.percent == null ? "…" : ` — ${u.percent}%`}`));
+        const bar = p.appendChild(h("div", "progress"));
+        const fill = bar.appendChild(h("div", u.percent == null ? "fill indeterminate" : "fill"));
+        if (u.percent != null) fill.style.width = `${u.percent}%`;
+        break;
+      }
+      case "installed": {
+        p.appendChild(h("p", undefined, `v${u.version} is installed. Restart to finish updating.`));
+        const go = row().appendChild(h("button", "btn primary", "Restart now"));
+        go.onclick = () => this.a.installUpdate();
+        break;
+      }
+      case "error": {
+        const e = p.appendChild(h("p", "error", `Update to v${u.version} failed.`));
+        e.title = u.message;
+        const r = row();
+        const retry = r.appendChild(h("button", "btn", "Retry"));
+        retry.onclick = () => this.a.installUpdate();
+        const later = r.appendChild(h("button", "btn", "Later"));
+        later.onclick = () => this.a.dismissUpdate();
+        break;
+      }
+    }
   }
 
   private projectMenu(m: SidebarModel): HTMLElement {
@@ -216,7 +265,15 @@ export class Sidebar {
       return row;
     }
     row.appendChild(h("span", "label", c.name));
+    if (c.tag) {
+      row.title = `${c.name}\nRunning in ${c.tag} — read-only live view`;
+      row.appendChild(h("span", "tag", c.tag));
+    }
     if (i < 9) row.appendChild(h("span", "num", String(i + 1))).title = `⌘${i + 1}`;
+    if (c.tag) {
+      row.onclick = () => this.a.selectChat(c.id);
+      return row;
+    }
     const x = row.appendChild(h("button", "close", "×"));
     x.title = "Close chat (⌘W)";
     x.onclick = (e) => {

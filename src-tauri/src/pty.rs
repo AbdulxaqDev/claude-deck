@@ -12,7 +12,7 @@ use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, Pt
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -118,9 +118,38 @@ pub fn utf8_complete_len(buf: &[u8]) -> usize {
     n
 }
 
+/// What a chat runs. Arguments are built here (never passed from the webview)
+/// so no other `claude` flags can be injected.
+#[derive(Debug, Clone, serde::Deserialize, PartialEq)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum Launch {
+    New { session_id: String },
+    Resume { session_id: String },
+}
+
+impl Launch {
+    pub fn claude_args(&self) -> Result<Vec<String>, String> {
+        let (flag, id) = match self {
+            Launch::New { session_id } => ("--session-id", session_id),
+            Launch::Resume { session_id } => ("--resume", session_id),
+        };
+        if !crate::validate::is_uuid(id) {
+            return Err("invalid session id".into());
+        }
+        Ok(vec![format!("{flag}={id}")])
+    }
+}
+
 struct Session {
     gen: u64,
     pid: Option<i32>,
+    /// Set once the child has been waited for; after that its pid may be reused,
+    /// so no further signals may be sent to it.
+    reaped: Arc<AtomicBool>,
     master: Box<dyn MasterPty + Send>,
     /// Input goes through a dedicated writer thread so a full PTY buffer
     /// (e.g. a huge paste) never blocks the caller.
@@ -148,7 +177,9 @@ impl PtyManager {
         D: Fn(Vec<u8>) + Send + 'static,
         E: FnOnce(Option<u32>) + Send + 'static,
     {
-        if self.sessions.lock().unwrap().contains_key(chat_id) {
+        // Check and insert under one lock so two spawns for the same chat can't race.
+        let mut map = self.sessions.lock().unwrap();
+        if map.contains_key(chat_id) {
             return Err("chat is already running".into());
         }
         let pair = native_pty_system()
@@ -184,16 +215,20 @@ impl PtyManager {
             })
             .map_err(|e| e.to_string())?;
         let gen = self.gen.fetch_add(1, Ordering::Relaxed);
-        self.sessions.lock().unwrap().insert(
+        let reaped = Arc::new(AtomicBool::new(false));
+        let reaped_by_waiter = reaped.clone();
+        map.insert(
             chat_id.to_string(),
             Session {
                 gen,
                 pid,
+                reaped,
                 master: pair.master,
                 input,
                 killer,
             },
         );
+        drop(map);
 
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
         std::thread::Builder::new()
@@ -270,6 +305,7 @@ impl PtyManager {
                     }
                 }
                 let code = child.wait().ok().map(|s| s.exit_code());
+                reaped_by_waiter.store(true, Ordering::SeqCst);
                 {
                     let mut map = mgr.sessions.lock().unwrap();
                     if map.get(&chat).is_some_and(|s| s.gen == gen) {
@@ -310,9 +346,12 @@ impl PtyManager {
             match s.pid {
                 Some(pid) if pid > 0 => {
                     signal_group(pid, libc::SIGHUP);
+                    let reaped = s.reaped.clone();
                     std::thread::spawn(move || {
                         std::thread::sleep(Duration::from_secs(2));
-                        signal_group(pid, libc::SIGKILL);
+                        if !reaped.load(Ordering::SeqCst) {
+                            signal_group(pid, libc::SIGKILL);
+                        }
                     });
                 }
                 _ => {
@@ -321,6 +360,16 @@ impl PtyManager {
             }
             drop(s); // closes the master: the reader sees EOF
         }
+    }
+
+    /// Process ids (== process group ids) of all running chats.
+    pub fn pids(&self) -> Vec<i32> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|s| s.pid)
+            .collect()
     }
 
     /// Kill every session (app shutdown). Blocks for at most ~300 ms.
@@ -332,37 +381,106 @@ impl PtyManager {
             .drain()
             .map(|(_, s)| s)
             .collect();
-        let pids: Vec<i32> = sessions
+        let targets: Vec<(i32, Arc<AtomicBool>)> = sessions
             .iter()
-            .filter_map(|s| s.pid)
-            .filter(|p| *p > 0)
+            .filter_map(|s| s.pid.filter(|p| *p > 0).map(|p| (p, s.reaped.clone())))
             .collect();
-        for p in &pids {
+        for (p, _) in &targets {
             signal_group(*p, libc::SIGHUP);
         }
         drop(sessions);
-        if !pids.is_empty() {
+        if !targets.is_empty() {
             std::thread::sleep(Duration::from_millis(300));
-            for p in &pids {
-                signal_group(*p, libc::SIGKILL);
+            for (p, reaped) in &targets {
+                if !reaped.load(Ordering::SeqCst) {
+                    signal_group(*p, libc::SIGKILL);
+                }
             }
         }
     }
 }
 
 /// The child is a session leader (portable-pty calls setsid), so pid == pgid.
+/// Only the process group is signalled; there is deliberately no single-pid
+/// fallback (a stray pid could belong to an unrelated process).
 fn signal_group(pid: i32, sig: i32) {
-    // SAFETY: plain syscalls; failure (ESRCH) is fine.
+    // SAFETY: plain syscall; failure (ESRCH) is fine.
     unsafe {
-        if libc::killpg(pid, sig) != 0 {
-            libc::kill(pid, sig);
-        }
+        libc::killpg(pid, sig);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_builds_only_session_flags() {
+        let id = "123e4567-e89b-42d3-a456-426614174000".to_string();
+        assert_eq!(
+            Launch::New {
+                session_id: id.clone()
+            }
+            .claude_args()
+            .unwrap(),
+            vec![format!("--session-id={id}")]
+        );
+        assert_eq!(
+            Launch::Resume {
+                session_id: id.clone()
+            }
+            .claude_args()
+            .unwrap(),
+            vec![format!("--resume={id}")]
+        );
+        for bad in [
+            "--dangerously-skip-permissions",
+            "abc",
+            "",
+            "123e4567-e89b-42d3-a456-42661417400\n",
+        ] {
+            assert!(
+                Launch::Resume {
+                    session_id: bad.into()
+                }
+                .claude_args()
+                .is_err(),
+                "{bad:?}"
+            );
+        }
+        let l: Launch =
+            serde_json::from_str(&format!(r#"{{"kind":"resume","sessionId":"{id}"}}"#)).unwrap();
+        assert_eq!(l, Launch::Resume { session_id: id });
+        assert!(
+            serde_json::from_str::<Launch>(r#"{"kind":"new","sessionId":"x","args":["-p"]}"#)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn second_spawn_for_same_chat_is_rejected_and_reaped_flag_set() {
+        let mgr = Arc::new(PtyManager::default());
+        let mk = || {
+            let mut c = CommandBuilder::new("/bin/sh");
+            c.args(["-c", "sleep 0.3"]);
+            c
+        };
+        let (tx, rx) = mpsc::channel();
+        mgr.spawn("dup", mk(), 80, 24, |_| {}, move |c| tx.send(c).unwrap())
+            .unwrap();
+        assert!(mgr.spawn("dup", mk(), 80, 24, |_| {}, |_| {}).is_err());
+        let reaped = mgr
+            .sessions
+            .lock()
+            .unwrap()
+            .get("dup")
+            .unwrap()
+            .reaped
+            .clone();
+        assert!(!reaped.load(Ordering::SeqCst));
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(reaped.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn utf8_boundaries() {

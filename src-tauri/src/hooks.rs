@@ -1,17 +1,24 @@
 //! Opt-in installation of Claude Code hooks that power the status icons.
 //!
 //! `enable` installs `~/.claude-deck/bin/claude-deck-hook` and MERGES one hook
-//! entry per event into `~/.claude/settings.json` (backup first, idempotent,
-//! never removes or reorders existing entries, aborts on invalid JSON).
-//! `disable` removes only entries whose command references `claude-deck-hook`.
+//! entry per event into `~/.claude/settings.json`; `disable` removes exactly the
+//! entries it wrote. Writes to settings.json are careful:
+//!  * aborts without writing if the file is not valid JSON;
+//!  * a one-time backup (`settings.json.bak-claude-deck`, 0600, never overwritten);
+//!  * atomic replace via a uniquely named temp file with the original file mode;
+//!  * a symlinked settings.json is updated at its target (the link is kept);
+//!  * optimistic concurrency: if the file changed while we worked, retry once;
+//!  * numbers are preserved verbatim (serde_json `arbitrary_precision`).
 
+use crate::fsutil;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
-use std::os::unix::fs::PermissionsExt;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 pub const HOOK_SCRIPT: &str = include_str!("../resources/claude-deck-hook.sh");
-const MARKER: &str = "claude-deck-hook";
 const BACKUP_SUFFIX: &str = "bak-claude-deck";
 
 /// (event, matcher, state argument)
@@ -28,12 +35,21 @@ pub fn settings_path(home: &Path) -> PathBuf {
     home.join(".claude").join("settings.json")
 }
 
+pub fn deck_dir(home: &Path) -> PathBuf {
+    home.join(".claude-deck")
+}
+
 pub fn script_path(home: &Path) -> PathBuf {
-    home.join(".claude-deck").join("bin").join(MARKER)
+    deck_dir(home).join("bin").join("claude-deck-hook")
 }
 
 fn command_for(state: &str) -> String {
-    format!("\"$HOME/.claude-deck/bin/{MARKER}\" {state}")
+    format!("\"$HOME/.claude-deck/bin/claude-deck-hook\" {state}")
+}
+
+/// Exactly the commands this app writes (disable removes only these).
+fn is_our_command(cmd: &str) -> bool {
+    EVENTS.iter().any(|(_, _, st)| cmd == command_for(st))
 }
 
 fn group_for(matcher: Option<&str>, state: &str) -> Value {
@@ -57,14 +73,16 @@ pub fn snippet() -> Value {
     json!({ "hooks": hooks })
 }
 
+fn hook_is_ours(h: &Value) -> bool {
+    h.get("command")
+        .and_then(Value::as_str)
+        .is_some_and(is_our_command)
+}
+
 fn group_has_ours(g: &Value) -> bool {
-    g.get("hooks").and_then(Value::as_array).is_some_and(|hs| {
-        hs.iter().any(|h| {
-            h.get("command")
-                .and_then(Value::as_str)
-                .is_some_and(|c| c.contains(MARKER))
-        })
-    })
+    g.get("hooks")
+        .and_then(Value::as_array)
+        .is_some_and(|hs| hs.iter().any(hook_is_ours))
 }
 
 fn event_has_ours(hooks: &Map<String, Value>, ev: &str) -> bool {
@@ -85,19 +103,79 @@ pub struct HooksStatus {
     pub error: Option<String>,
 }
 
-fn read_settings(home: &Path) -> Result<Option<Value>, String> {
+/// What we read, so we can detect concurrent modification before replacing.
+#[derive(Debug, Clone, PartialEq)]
+struct Fingerprint {
+    mtime_ns: i128,
+    size: u64,
+    hash: u64,
+}
+
+struct Loaded {
+    /// The real file to replace (symlinks resolved).
+    target: PathBuf,
+    raw: Option<String>,
+    value: Value,
+    mode: u32,
+    fp: Option<Fingerprint>,
+}
+
+fn fingerprint(path: &Path) -> Option<Fingerprint> {
+    let md = std::fs::metadata(path).ok()?;
+    let bytes = std::fs::read(path).ok()?;
+    let mut h = DefaultHasher::new();
+    bytes.hash(&mut h);
+    Some(Fingerprint {
+        mtime_ns: md.mtime() as i128 * 1_000_000_000 + md.mtime_nsec() as i128,
+        size: md.len(),
+        hash: h.finish(),
+    })
+}
+
+fn load(home: &Path) -> Result<Loaded, String> {
     let p = settings_path(home);
-    match std::fs::read_to_string(&p) {
-        Ok(s) if s.trim().is_empty() => Ok(Some(json!({}))),
-        Ok(s) => serde_json::from_str::<Value>(&s).map(Some).map_err(|e| {
+    let target = match std::fs::canonicalize(&p) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if std::fs::symlink_metadata(&p).is_ok() {
+                return Err(format!(
+                    "{} is a dangling symlink; nothing was changed",
+                    p.display()
+                ));
+            }
+            return Ok(Loaded {
+                target: p,
+                raw: None,
+                value: json!({}),
+                mode: 0o600,
+                fp: None,
+            });
+        }
+        Err(e) => return Err(format!("cannot read {}: {e}", p.display())),
+    };
+    let fp = fingerprint(&target);
+    let raw = std::fs::read_to_string(&target)
+        .map_err(|e| format!("cannot read {}: {e}", p.display()))?;
+    let mode = std::fs::metadata(&target)
+        .map(|m| m.permissions().mode() & 0o777)
+        .unwrap_or(0o600);
+    let value = if raw.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str::<Value>(&raw).map_err(|e| {
             format!(
                 "{} is not valid JSON ({e}); nothing was changed",
                 p.display()
             )
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("cannot read {}: {e}", p.display())),
-    }
+        })?
+    };
+    Ok(Loaded {
+        target,
+        raw: Some(raw),
+        value,
+        mode,
+        fp,
+    })
 }
 
 pub fn status(home: &Path) -> HooksStatus {
@@ -110,9 +188,9 @@ pub fn status(home: &Path) -> HooksStatus {
         snippet,
         error: None,
     };
-    match read_settings(home) {
-        Ok(Some(v)) => {
-            if let Some(h) = v.get("hooks").and_then(Value::as_object) {
+    match load(home) {
+        Ok(l) => {
+            if let Some(h) = l.value.get("hooks").and_then(Value::as_object) {
                 let n = EVENTS
                     .iter()
                     .filter(|(ev, _, _)| event_has_ours(h, ev))
@@ -121,119 +199,148 @@ pub fn status(home: &Path) -> HooksStatus {
                 st.partial = n > 0 && n < EVENTS.len();
             }
         }
-        Ok(None) => {}
         Err(e) => st.error = Some(e),
     }
     st
 }
 
+/// Install/refresh the helper script in a private, user-owned directory.
 pub fn install_script(home: &Path) -> Result<(), String> {
     let p = script_path(home);
     let dir = p.parent().unwrap();
-    std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    if std::fs::read_to_string(&p).ok().as_deref() != Some(HOOK_SCRIPT) {
-        let tmp = p.with_extension("tmp");
-        std::fs::write(&tmp, HOOK_SCRIPT).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &p).map_err(|e| e.to_string())?;
+    fsutil::ensure_private_dir(&deck_dir(home)).map_err(|e| e.to_string())?;
+    fsutil::ensure_private_dir(dir).map_err(|e| e.to_string())?;
+    if let Ok(md) = std::fs::symlink_metadata(&p) {
+        if md.file_type().is_symlink() {
+            return Err(format!(
+                "{} is a symlink; refusing to write it",
+                p.display()
+            ));
+        }
+        if std::fs::read_to_string(&p).ok().as_deref() == Some(HOOK_SCRIPT)
+            && md.permissions().mode() & 0o777 == 0o700
+        {
+            return Ok(());
+        }
     }
-    Ok(())
+    fsutil::atomic_write(&p, HOOK_SCRIPT.as_bytes(), 0o700, || Ok(()))
 }
 
-fn write_settings(home: &Path, v: &Value, had_file: bool) -> Result<(), String> {
-    let p = settings_path(home);
-    std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
-    if had_file {
-        let bak = p.with_extension(format!("json.{BACKUP_SUFFIX}"));
-        std::fs::copy(&p, &bak).map_err(|e| format!("backup to {} failed: {e}", bak.display()))?;
+/// Apply `change` to settings.json. `change` returns false when nothing needs
+/// to be written. Retries once if the file is modified concurrently.
+fn modify(
+    home: &Path,
+    change: impl Fn(&mut Value) -> Result<bool, String>,
+) -> Result<bool, String> {
+    for attempt in 0..2 {
+        let mut l = load(home)?;
+        if !change(&mut l.value)? {
+            return Ok(false);
+        }
+        let mut out = serde_json::to_string_pretty(&l.value).map_err(|e| e.to_string())?;
+        out.push('\n');
+        serde_json::from_str::<Value>(&out).map_err(|e| e.to_string())?;
+        if let Some(raw) = &l.raw {
+            // One-time backup of the user's original file; never overwritten.
+            let bak = settings_path(home).with_extension(format!("json.{BACKUP_SUFFIX}"));
+            fsutil::create_new_private(&bak, raw.as_bytes())
+                .map_err(|e| format!("backup failed ({e}); nothing was changed"))?;
+        } else if let Some(dir) = l.target.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        let expected = l.fp.clone();
+        let target = l.target.clone();
+        let res = fsutil::atomic_write(&l.target, out.as_bytes(), l.mode, || {
+            let now = if expected.is_some() {
+                fingerprint(&target)
+            } else {
+                None
+            };
+            let appeared = expected.is_none() && target.exists();
+            if now != expected || appeared {
+                Err("CONFLICT".into())
+            } else {
+                Ok(())
+            }
+        });
+        match res {
+            Ok(()) => return Ok(true),
+            Err(e) if e == "CONFLICT" && attempt == 0 => continue,
+            Err(e) if e == "CONFLICT" => return Err(
+                "settings.json is being changed by another program; nothing was changed, try again"
+                    .into(),
+            ),
+            Err(e) => return Err(e),
+        }
     }
-    let mut out = serde_json::to_string_pretty(v).map_err(|e| e.to_string())?;
-    out.push('\n');
-    // Validate what we are about to write.
-    serde_json::from_str::<Value>(&out).map_err(|e| e.to_string())?;
-    let tmp = p.with_extension("json.claude-deck-tmp");
-    std::fs::write(&tmp, out).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, &p).map_err(|e| format!("replace {}: {e}", p.display()))?;
-    Ok(())
+    unreachable!()
 }
 
 /// Install the helper and merge our hook entries. Returns true if settings changed.
 pub fn enable(home: &Path) -> Result<bool, String> {
-    let existing = read_settings(home)?;
-    let had_file = existing.is_some();
-    let mut root = existing.unwrap_or_else(|| json!({}));
-    let obj = root
-        .as_object_mut()
-        .ok_or("settings.json is not a JSON object; nothing was changed")?;
-    let hooks = obj.entry("hooks").or_insert_with(|| json!({}));
-    let hooks = hooks
-        .as_object_mut()
-        .ok_or("\"hooks\" in settings.json is not an object; nothing was changed")?;
-    let mut changed = false;
-    for (ev, m, st) in EVENTS {
-        if event_has_ours(hooks, ev) {
-            continue;
-        }
-        let arr = hooks.entry(*ev).or_insert_with(|| json!([]));
-        let arr = arr
-            .as_array_mut()
-            .ok_or_else(|| format!("hooks.{ev} is not an array; nothing was changed"))?;
-        arr.push(group_for(*m, st));
-        changed = true;
-    }
+    // Validate settings.json before touching anything else.
+    load(home)?;
     install_script(home)?;
-    if changed {
-        write_settings(home, &root, had_file)?;
-    }
-    Ok(changed)
+    modify(home, |root| {
+        let obj = root
+            .as_object_mut()
+            .ok_or("settings.json is not a JSON object; nothing was changed")?;
+        let hooks = obj.entry("hooks").or_insert_with(|| json!({}));
+        let hooks = hooks
+            .as_object_mut()
+            .ok_or("\"hooks\" in settings.json is not an object; nothing was changed")?;
+        let mut changed = false;
+        for (ev, m, st) in EVENTS {
+            if event_has_ours(hooks, ev) {
+                continue;
+            }
+            let arr = hooks.entry(*ev).or_insert_with(|| json!([]));
+            let arr = arr
+                .as_array_mut()
+                .ok_or_else(|| format!("hooks.{ev} is not an array; nothing was changed"))?;
+            arr.push(group_for(*m, st));
+            changed = true;
+        }
+        Ok(changed)
+    })
 }
 
-/// Remove only our entries. Returns true if settings changed.
+/// Remove exactly the entries this app wrote. Returns true if settings changed.
 pub fn disable(home: &Path) -> Result<bool, String> {
-    let Some(mut root) = read_settings(home)? else {
-        return Ok(false);
-    };
-    let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) else {
-        return Ok(false);
-    };
-    let mut changed = false;
-    let mut emptied = Vec::new();
-    for (ev, groups) in hooks.iter_mut() {
-        let Some(groups) = groups.as_array_mut() else {
-            continue;
+    modify(home, |root| {
+        let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) else {
+            return Ok(false);
         };
-        if !groups.iter().any(group_has_ours) {
-            continue;
-        }
-        changed = true;
-        groups.retain_mut(|g| {
-            if !group_has_ours(g) {
-                return true;
+        let mut changed = false;
+        let mut emptied = Vec::new();
+        for (ev, groups) in hooks.iter_mut() {
+            let Some(groups) = groups.as_array_mut() else {
+                continue;
+            };
+            if !groups.iter().any(group_has_ours) {
+                continue;
             }
-            let hs = g.get_mut("hooks").and_then(Value::as_array_mut).unwrap();
-            hs.retain(|h| {
-                !h.get("command")
-                    .and_then(Value::as_str)
-                    .is_some_and(|c| c.contains(MARKER))
+            changed = true;
+            groups.retain_mut(|g| {
+                if !group_has_ours(g) {
+                    return true;
+                }
+                let hs = g.get_mut("hooks").and_then(Value::as_array_mut).unwrap();
+                hs.retain(|h| !hook_is_ours(h));
+                !hs.is_empty()
             });
-            !hs.is_empty()
-        });
-        if groups.is_empty() {
-            emptied.push(ev.clone());
+            if groups.is_empty() {
+                emptied.push(ev.clone());
+            }
         }
-    }
-    for ev in emptied {
-        hooks.shift_remove(&ev);
-    }
-    if changed && hooks.is_empty() {
-        root.as_object_mut().unwrap().shift_remove("hooks");
-    }
-    if !changed {
-        return Ok(false);
-    }
-    write_settings(home, &root, true)?;
-    Ok(true)
+        for ev in emptied {
+            hooks.shift_remove(&ev);
+        }
+        if changed && hooks.is_empty() {
+            root.as_object_mut().unwrap().shift_remove("hooks");
+        }
+        Ok(changed)
+    })
 }
 
 #[cfg(test)]
@@ -284,7 +391,7 @@ mod tests {
         assert!(stop[1]["hooks"][0]["command"]
             .as_str()
             .unwrap()
-            .contains(MARKER));
+            .contains("claude-deck-hook"));
         assert_eq!(v["hooks"]["PreToolUse"][0]["matcher"], "Bash");
         assert_eq!(v["hooks"]["PostToolUse"][0]["matcher"], "*");
         let st = status(h.path());
@@ -293,7 +400,7 @@ mod tests {
             .unwrap()
             .permissions()
             .mode();
-        assert_eq!(mode & 0o111, 0o111);
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     #[test]
@@ -335,6 +442,108 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(settings_path(h.path())).unwrap())
                 .unwrap();
         assert_eq!(v, snippet());
+    }
+
+    #[test]
+    fn preserves_mode_numbers_and_symlink_and_keeps_first_backup() {
+        let h = tempfile::tempdir().unwrap();
+        let real_dir = h.path().join("dotfiles");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::create_dir_all(h.path().join(".claude")).unwrap();
+        let real = real_dir.join("claude-settings.json");
+        let original = r#"{"big": 12345678901234567890, "f": 1.10, "hooks": {}}"#;
+        std::fs::write(&real, original).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&real, settings_path(h.path())).unwrap();
+
+        assert!(enable(h.path()).unwrap());
+        let link_md = std::fs::symlink_metadata(settings_path(h.path())).unwrap();
+        assert!(link_md.file_type().is_symlink(), "symlink kept");
+        let out = std::fs::read_to_string(&real).unwrap();
+        assert!(
+            out.contains("12345678901234567890"),
+            "big int preserved: {out}"
+        );
+        assert!(out.contains("1.10"), "decimal text preserved: {out}");
+        assert_eq!(
+            std::fs::metadata(&real).unwrap().mode() & 0o777,
+            0o600,
+            "mode preserved"
+        );
+        let bak = h.path().join(".claude/settings.json.bak-claude-deck");
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), original);
+        assert_eq!(std::fs::metadata(&bak).unwrap().mode() & 0o777, 0o600);
+
+        // A later change never overwrites the first backup.
+        assert!(disable(h.path()).unwrap());
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), original);
+        // No temp files left behind.
+        let leftovers: Vec<_> = std::fs::read_dir(&real_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn disable_only_removes_exact_commands() {
+        let user_cmd = "/opt/my-claude-deck-hook-wrapper running";
+        let h = home_with(&format!(
+            r#"{{"hooks":{{"Stop":[{{"hooks":[{{"type":"command","command":"{user_cmd}"}}]}}]}}}}"#
+        ));
+        enable(h.path()).unwrap();
+        disable(h.path()).unwrap();
+        let v: Value =
+            serde_json::from_str(&std::fs::read_to_string(settings_path(h.path())).unwrap())
+                .unwrap();
+        assert_eq!(v["hooks"]["Stop"][0]["hooks"][0]["command"], user_cmd);
+        assert_eq!(v["hooks"].as_object().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn concurrent_modification_retries_then_aborts() {
+        let h = home_with(r#"{"a": 1}"#);
+        let p = settings_path(h.path());
+        // Changes the file during the first attempt only: second attempt succeeds.
+        let calls = std::cell::Cell::new(0);
+        let r = modify(h.path(), |v| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                std::fs::write(&p, r#"{"a": 2}"#).unwrap();
+            }
+            v.as_object_mut().unwrap().insert("x".into(), json!(true));
+            Ok(true)
+        });
+        assert!(r.unwrap());
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(v["a"], json!(2), "re-read the concurrent change");
+        assert_eq!(v["x"], json!(true));
+        // Changes it on every attempt: aborts, the other writer's content stays.
+        let n = std::cell::Cell::new(0);
+        let r = modify(h.path(), |v| {
+            n.set(n.get() + 1);
+            std::fs::write(&p, format!(r#"{{"other": {}}}"#, n.get())).unwrap();
+            v.as_object_mut().unwrap().insert("y".into(), json!(1));
+            Ok(true)
+        });
+        assert!(r.is_err());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), r#"{"other": 2}"#);
+    }
+
+    #[test]
+    fn helper_refuses_symlink_and_private_dirs() {
+        let h = tempfile::tempdir().unwrap();
+        install_script(h.path()).unwrap();
+        let dmode = std::fs::metadata(deck_dir(h.path())).unwrap().mode() & 0o777;
+        assert_eq!(dmode, 0o700);
+        let p = script_path(h.path());
+        std::fs::remove_file(&p).unwrap();
+        let victim = h.path().join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        std::os::unix::fs::symlink(&victim, &p).unwrap();
+        assert!(install_script(h.path()).is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
     }
 
     /// End-to-end: run the real helper script against a real socket.

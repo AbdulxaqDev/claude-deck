@@ -2,11 +2,11 @@
 //! `claude-deck-hook` helper (run by Claude Code hooks inside each chat's PTY).
 //! Purely event-driven: one blocking accept loop on a dedicated thread.
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const STATES: &[&str] = &["running", "waiting", "done", "idle", "clear"];
 
@@ -17,15 +17,11 @@ pub fn socket_path(home: &Path) -> PathBuf {
         .join(format!("deck-{}.sock", std::process::id()))
 }
 
-fn valid_chat_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-}
-
 pub fn parse_line(line: &str) -> Option<(String, String)> {
     let mut it = line.split_whitespace();
     let chat = it.next()?;
     let state = it.next()?;
-    if it.next().is_some() || !valid_chat_id(chat) || !STATES.contains(&state) {
+    if it.next().is_some() || !crate::validate::is_chat_id(chat) || !STATES.contains(&state) {
         return None;
     }
     Some((chat.to_string(), state.to_string()))
@@ -37,36 +33,69 @@ where
     F: Fn(String, String) + Send + 'static,
 {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        // The run dir must be private; otherwise no socket.
+        crate::fsutil::ensure_private_dir(dir)?;
         cleanup_stale(dir);
     }
     let _ = std::fs::remove_file(path);
     let listener = UnixListener::bind(path)?;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     std::thread::Builder::new()
         .name("state-sock".into())
         .spawn(move || {
             for conn in listener.incoming() {
                 let Ok(mut s) = conn else { continue };
-                let _ = s.set_read_timeout(Some(Duration::from_millis(250)));
-                // Emit each line as soon as it arrives (the client may not half-close).
-                let mut reader = BufReader::new((&mut s).take(4096));
-                let mut line = String::new();
-                for _ in 0..16 {
-                    line.clear();
-                    match reader.read_line(&mut line) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
-                            if let Some((chat, state)) = parse_line(&line) {
-                                on_state(chat, state);
-                            }
-                        }
+                if let Some(line) = read_one_line(&mut s) {
+                    if let Some((chat, state)) = parse_line(&line) {
+                        on_state(chat, state);
                     }
                 }
             }
         })?;
     Ok(())
+}
+
+pub const MAX_LINE: usize = 128;
+pub const CONN_DEADLINE: Duration = Duration::from_millis(500);
+
+/// Read at most one line of at most MAX_LINE bytes, spending at most
+/// CONN_DEADLINE on the connection in total (slow clients can't stall us).
+fn read_one_line(s: &mut impl ReadTimeout) -> Option<String> {
+    let deadline = Instant::now() + CONN_DEADLINE;
+    let mut buf = [0u8; MAX_LINE];
+    let mut n = 0;
+    while n < MAX_LINE {
+        let left = deadline.checked_duration_since(Instant::now())?;
+        if left.is_zero() {
+            return None;
+        }
+        // macOS rejects SO_RCVTIMEO (EINVAL) once the peer has already closed;
+        // then reads can't block anyway, so the error is safe to ignore.
+        let _ = s.set_timeout(left);
+        match s.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => {
+                n += k;
+                if buf[..n].contains(&b'\n') {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let end = buf[..n].iter().position(|b| *b == b'\n').unwrap_or(n);
+    std::str::from_utf8(&buf[..end]).ok().map(str::to_string)
+}
+
+/// A readable stream with a settable read timeout (UnixStream; mockable in tests).
+pub trait ReadTimeout: Read {
+    fn set_timeout(&mut self, d: Duration) -> std::io::Result<()>;
+}
+
+impl ReadTimeout for std::os::unix::net::UnixStream {
+    fn set_timeout(&mut self, d: Duration) -> std::io::Result<()> {
+        self.set_read_timeout(Some(d))
+    }
 }
 
 /// Remove sockets left behind by crashed instances (pid no longer alive).
@@ -116,6 +145,35 @@ mod tests {
         assert_eq!(parse_line("a/b done"), None);
         assert_eq!(parse_line("abc done extra"), None);
         assert_eq!(parse_line(""), None);
+    }
+
+    #[test]
+    fn slow_or_huge_clients_are_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run/t.sock");
+        let (tx, rx) = mpsc::channel();
+        start(&path, move |c, s| tx.send((c, s)).unwrap()).unwrap();
+        // A client that connects and never sends anything...
+        let _idle = UnixStream::connect(&path).unwrap();
+        // ...and one that sends a huge line without newline.
+        let mut big = UnixStream::connect(&path).unwrap();
+        let _ = big.write_all(&[b'a'; 4096]);
+        // A well-behaved client is still served promptly.
+        let t0 = std::time::Instant::now();
+        let mut c = UnixStream::connect(&path).unwrap();
+        c.write_all(b"ok-1 done\n").unwrap();
+        let got = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(got, ("ok-1".into(), "done".into()));
+        assert!(
+            t0.elapsed() < Duration::from_millis(1500),
+            "{:?}",
+            t0.elapsed()
+        );
+        let mode = std::fs::metadata(path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     #[test]

@@ -1,9 +1,12 @@
 import "./styles.css";
 import { invoke, Channel } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { open as openDialog, ask } from "@tauri-apps/plugin-dialog";
+import { ask, message } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { ChatTerminal } from "./terminal";
+import { LiveView } from "./liveview";
+import { Updater } from "./updater";
+import { relaunch } from "@tauri-apps/plugin-process";
 import {
   Sidebar,
   type ChatStatus,
@@ -25,6 +28,23 @@ interface Chat {
   term: ChatTerminal;
 }
 
+/** A session of this project running in another terminal (iTerm, …). */
+interface ExternalSession {
+  sessionId: string;
+  pid: number;
+  /** Process start time (unix seconds), re-checked by Rust before Take over. */
+  start: number;
+  terminal: string;
+  exact: boolean;
+  title: string;
+  mtimeMs: number;
+  status: "running" | "idle";
+  /** Set locally once the external process is gone while being viewed. */
+  ended?: boolean;
+}
+
+const EXT = "ext:";
+
 interface HooksStatus {
   enabled: boolean;
   partial: boolean;
@@ -38,6 +58,7 @@ interface AppInfo {
   home: string;
   version: string;
   statusSocket: boolean;
+  statusSocketError: string | null;
   hooksPromptDismissed: boolean;
 }
 
@@ -48,6 +69,7 @@ const S = {
   chats: [] as Chat[],
   activeByProject: new Map<string, string>(),
   history: [] as SessionInfo[],
+  external: [] as ExternalSession[],
   menuOpen: false,
   editing: null as Editing,
   draft: "",
@@ -58,6 +80,9 @@ const S = {
 
 const $ = (id: string) => document.getElementById(id)!;
 const terminalsEl = $("terminals");
+const live = new LiveView($("live"));
+const updater = new Updater(() => render());
+live.onAction = () => void takeOverActive();
 const sidebar = new Sidebar($("sidebar"), {
   toggleMenu: (open) => {
     S.menuOpen = open ?? !S.menuOpen;
@@ -91,6 +116,11 @@ const sidebar = new Sidebar($("sidebar"), {
   closeChat: (id) => void closeChat(id),
   openHistory: (s) => void openHistory(s),
   openHooks: () => void openHooksModal(),
+  installUpdate: () => void installUpdate(),
+  dismissUpdate: () => {
+    updater.dismiss();
+    focusActive();
+  },
   dismissHooksPrompt: () => {
     S.hooksPromptDismissed = true;
     void invoke("set_hooks_prompt_dismissed", { dismissed: true });
@@ -107,18 +137,31 @@ const activeChat = (): Chat | undefined => {
   const id = S.activeByProject.get(S.current.path);
   return id ? chatById(id) : undefined;
 };
+const activeExternal = (): ExternalSession | undefined => {
+  if (!S.current) return undefined;
+  const id = S.activeByProject.get(S.current.path);
+  return id?.startsWith(EXT) ? S.external.find((e) => EXT + e.sessionId === id) : undefined;
+};
+/** Sidebar order: Deck chats first, then external sessions. */
+const projectEntryIds = (): string[] => [
+  ...projectChats().map((c) => c.id),
+  ...S.external.map((e) => EXT + e.sessionId),
+];
 const needsAttention = (c: Chat) => c.status === "waiting" || (c.unread && c.status === "done");
 
 function focusActive() {
   requestAnimationFrame(() => {
     const a = document.activeElement;
     if (a instanceof HTMLInputElement) return;
-    activeChat()?.term.focus();
+    if (activeExternal()) live.focus();
+    else activeChat()?.term.focus();
   });
 }
 
 function render() {
   const active = activeChat();
+  const ext = activeExternal();
+  const extIds = new Set(S.external.map((e) => e.sessionId));
   sidebar.render({
     projects: S.projects,
     current: S.current,
@@ -131,16 +174,35 @@ function render() {
       unread: c.unread,
       exited: c.exited,
       active: c === active,
-    })),
-    history: S.history,
+    })).concat(
+      S.external.map((e) => ({
+        id: EXT + e.sessionId,
+        name: e.title,
+        status: e.ended ? null : e.status,
+        unread: false,
+        exited: !!e.ended,
+        active: e === ext,
+        tag: e.terminal,
+      })),
+    ),
+    history: S.history.filter((h) => !extIds.has(h.sessionId)),
     editing: S.editing,
     draft: S.draft,
-    hooks: S.hooks ? { enabled: S.hooks.enabled, error: S.hooks.error } : null,
+    hooks: S.hooks
+      ? { enabled: S.hooks.enabled, error: S.hooks.error ?? (S.info?.statusSocketError ? `Status socket unavailable: ${S.info.statusSocketError}` : null) }
+      : null,
     showHooksPrompt: !S.hooksPromptDismissed && !!S.info?.statusSocket,
+    update: updater.state,
   });
-  $("title-chat").textContent = active ? active.name : S.current ? S.current.name : "Claude Deck";
+  $("title-chat").textContent = active
+    ? active.name
+    : ext
+      ? `${ext.title} · ${ext.terminal}`
+      : S.current
+        ? S.current.name
+        : "Claude Deck";
   $("title-path").textContent = S.current ? S.current.path.replace(S.info?.home ?? "\0", "~") : "";
-  renderEmpty(active);
+  renderEmpty(active || ext);
   updateBadge();
 }
 
@@ -152,7 +214,7 @@ function updateBadge() {
   void invoke("set_badge", { count: n });
 }
 
-function renderEmpty(active: Chat | undefined) {
+function renderEmpty(active: unknown) {
   const el = $("empty");
   if (active) {
     el.hidden = true;
@@ -188,8 +250,14 @@ function renderEmpty(active: Chat | undefined) {
 async function pickProject() {
   S.menuOpen = false;
   render();
-  const dir = await openDialog({ directory: true, multiple: false, title: "Open project folder" });
-  if (typeof dir === "string" && dir) await switchProject(dir);
+  // The native picker runs in Rust; only folders picked there become projects.
+  let dir: string | null = null;
+  try {
+    dir = await invoke<string | null>("project_pick");
+  } catch (e) {
+    await message(String(e), { title: "Cannot open project", kind: "error" });
+  }
+  if (dir) await switchProject(dir);
   else focusActive();
 }
 
@@ -209,24 +277,48 @@ async function switchProject(path: string) {
   }
   S.current = S.projects.find((p) => p.path === path) ?? null;
   S.history = [];
+  S.external = [];
   void invoke("history_watch", { project: path });
   showActiveTerminal();
   render();
   void refreshHistory();
+  void refreshExternal();
   focusActive();
 }
 
 // ---------------------------------------------------------------- chats
 function showActiveTerminal() {
   const active = activeChat();
+  const ext = activeExternal();
+  terminalsEl.hidden = !!ext;
   for (const c of S.chats) if (c !== active) c.term.hide();
   if (active) {
     active.term.show();
     if (active.unread) active.unread = false;
   }
+  if (ext && S.current) {
+    updateLiveBanner(ext);
+    live.show();
+    void live.open(S.current.path, ext.sessionId);
+  } else {
+    live.hide();
+    live.close();
+  }
+}
+
+function updateLiveBanner(e: ExternalSession) {
+  if (e.ended) live.setBanner(`No longer running in ${e.terminal}.`, "Resume here");
+  else live.setBanner(`Running in ${e.terminal} — read-only live view`, "Take over");
 }
 
 function activateChat(id: string) {
+  if (id.startsWith(EXT)) {
+    if (!S.current) return;
+    S.activeByProject.set(S.current.path, id);
+    showActiveTerminal();
+    render();
+    return;
+  }
   const c = chatById(id);
   if (!c) return;
   if (S.current?.path !== c.project) {
@@ -307,12 +399,16 @@ async function createChat(name: string, resumeId: string | null, persistName: bo
   showActiveTerminal();
   render();
   if (persistName) void invoke("set_chat_name", { sessionId: chat.sessionId, name });
-  await spawnPty(chat, resumeId ? ["--resume", resumeId] : ["--session-id", chat.sessionId]);
+  await spawnPty(chat, resumeId ? { kind: "resume", sessionId: resumeId } : { kind: "new", sessionId: chat.sessionId });
   void refreshHistory();
+  void refreshExternal();
   focusActive();
 }
 
-async function spawnPty(chat: Chat, args: string[]) {
+/** What a chat runs; Rust turns this into `--session-id=<uuid>` / `--resume=<uuid>`. */
+type Launch = { kind: "new" | "resume"; sessionId: string };
+
+async function spawnPty(chat: Chat, launch: Launch) {
   const ch = new Channel<unknown>();
   ch.onmessage = (m) => {
     if (m instanceof ArrayBuffer) chat.term.write(new Uint8Array(m));
@@ -325,7 +421,7 @@ async function spawnPty(chat: Chat, args: string[]) {
     await invoke("pty_spawn", {
       chatId: chat.id,
       cwd: chat.project,
-      args,
+      launch,
       cols: chat.term.term.cols,
       rows: chat.term.term.rows,
       onData: ch,
@@ -345,7 +441,7 @@ async function restartChat(c: Chat) {
   c.status = null;
   c.term.write("\x1b[2m[restarting…]\x1b[0m\r\n");
   const exists = await invoke<boolean>("session_exists", { project: c.project, sessionId: c.sessionId }).catch(() => false);
-  await spawnPty(c, exists ? ["--resume", c.sessionId] : ["--session-id", c.sessionId]);
+  await spawnPty(c, { kind: exists ? "resume" : "new", sessionId: c.sessionId });
 }
 
 async function closeChat(id: string) {
@@ -377,13 +473,19 @@ async function closeChat(id: string) {
   showActiveTerminal();
   render();
   void refreshHistory();
+  void refreshExternal();
   focusActive();
 }
 
 async function openHistory(s: SessionInfo) {
   const open = S.chats.find((c) => c.sessionId === s.sessionId);
+  // Never start a second copy of a session that is live in another terminal.
+  if (!open) await refreshExternal();
+  const ext = S.external.find((e) => e.sessionId === s.sessionId && !e.ended);
   if (open) {
     activateChat(open.id);
+  } else if (ext) {
+    activateChat(EXT + ext.sessionId);
   } else {
     await createChat(s.title, s.sessionId, false);
   }
@@ -391,19 +493,80 @@ async function openHistory(s: SessionInfo) {
 }
 
 function switchByIndex(i: number) {
-  const list = projectChats();
+  const list = projectEntryIds();
   if (list[i]) {
-    activateChat(list[i].id);
+    activateChat(list[i]);
     focusActive();
   }
 }
 
 function cycle(delta: number) {
-  const list = projectChats();
-  const a = activeChat();
-  if (!list.length) return;
-  const i = a ? list.indexOf(a) : -1;
+  const list = projectEntryIds();
+  if (!list.length || !S.current) return;
+  const cur = S.activeByProject.get(S.current.path);
+  const i = cur ? list.indexOf(cur) : -1;
   switchByIndex((i + delta + list.length) % list.length);
+}
+
+// ---------------------------------------------------------------- external sessions
+let extSeq = 0;
+async function refreshExternal() {
+  const project = S.current?.path;
+  if (!project) return;
+  const seq = ++extSeq;
+  const exclude = S.chats.filter((c) => c.project === project).map((c) => c.sessionId);
+  let list: ExternalSession[];
+  try {
+    list = await invoke<ExternalSession[]>("external_scan", { project, exclude });
+  } catch {
+    return;
+  }
+  if (seq !== extSeq || S.current?.path !== project) return;
+  // Keep the session being viewed in the list (marked ended) if its process went away.
+  // Sessions open as Deck chats are never shown as external.
+  const open = new Set(S.chats.filter((c) => c.project === project).map((c) => c.sessionId));
+  list = list.filter((e) => !open.has(e.sessionId));
+  // Keep the session being viewed in the list (marked ended) if its process went away.
+  const viewed = activeExternal();
+  if (viewed && !list.some((e) => e.sessionId === viewed.sessionId)) {
+    list = [...list, { ...viewed, ended: true, status: "idle" }];
+  }
+  const changed = JSON.stringify(list) !== JSON.stringify(S.external);
+  S.external = list;
+  if (!changed) return;
+  const ext = activeExternal();
+  if (ext) updateLiveBanner(ext);
+  if (!ext && S.activeByProject.get(project)?.startsWith(EXT)) {
+    S.activeByProject.delete(project);
+    showActiveTerminal();
+  }
+  render();
+}
+
+async function takeOverActive() {
+  const e = activeExternal();
+  const project = S.current?.path;
+  if (!e || !project) return;
+  if (!e.ended) {
+    const how = e.exact ? "" : "\n\n(Claude Deck matched this process to the session by its working folder and recent activity.)";
+    const ok = await ask(
+      `Stop the Claude Code process running this session in ${e.terminal} (PID ${e.pid}) and continue it here?\n\n` +
+        `It receives SIGTERM and exits; the ${e.terminal} window itself stays open. Anything typed there but not sent is lost.${how}`,
+      { title: "Take over session", kind: "warning", okLabel: "Stop & take over", cancelLabel: "Cancel" },
+    );
+    if (!ok) return;
+    try {
+      await invoke("external_terminate", { pid: e.pid, start: e.start, project });
+    } catch (err) {
+      await message(String(err), { title: "Could not take over", kind: "error" });
+      return;
+    }
+  }
+  S.external = S.external.filter((x) => x.sessionId !== e.sessionId);
+  S.activeByProject.delete(project);
+  live.close();
+  await createChat(e.title, e.sessionId, false);
+  void refreshExternal();
 }
 
 // ---------------------------------------------------------------- history
@@ -518,6 +681,47 @@ async function openHooksModal() {
   root.appendChild(back);
 }
 
+// ---------------------------------------------------------------- updates
+async function installUpdate() {
+  if (updater.state.kind !== "installed") {
+    const ok = await updater.downloadAndInstall();
+    if (!ok) return;
+  }
+  const running = S.chats.filter((c) => !c.exited).length;
+  if (running > 0) {
+    const ok = await ask(
+      `Restarting will stop ${running} running chat${running === 1 ? "" : "s"}; ${running === 1 ? "it" : "they"} can be resumed from History.`,
+      { title: "Restart to update", kind: "warning", okLabel: "Restart", cancelLabel: "Later" },
+    );
+    if (!ok) {
+      focusActive();
+      return;
+    }
+  }
+  await invoke("pty_kill_all").catch(() => {});
+  await relaunch();
+}
+
+async function checkForUpdatesManually() {
+  try {
+    const v = await updater.check(true);
+    if (!v) {
+      await message(`You're up to date (v${S.info?.version ?? "?"}).`, { title: "Check for Updates", kind: "info" });
+    } else if (updater.state.kind === "available") {
+      const ok = await ask(`Claude Deck v${v} is available (you have v${S.info?.version ?? "?"}).`, {
+        title: "Update available",
+        kind: "info",
+        okLabel: "Update now",
+        cancelLabel: "Later",
+      });
+      if (ok) await installUpdate();
+    }
+  } catch (e) {
+    await message(`Could not check for updates.\n\n${String(e)}`, { title: "Check for Updates", kind: "error" });
+  }
+  focusActive();
+}
+
 // ---------------------------------------------------------------- claude check
 async function checkClaude() {
   const r = await invoke<{ found: boolean; path: string | null }>("check_claude");
@@ -546,8 +750,20 @@ function onMenu(id: string) {
     case "open_project":
       void pickProject();
       break;
+    case "check_updates":
+      void checkForUpdatesManually();
+      break;
     case "close_chat":
       if (active) void closeChat(active.id);
+      else if (activeExternal() && S.current) {
+        // Just leave the read-only view; the external process keeps running.
+        const first = projectChats()[0];
+        if (first) S.activeByProject.set(S.current.path, first.id);
+        else S.activeByProject.delete(S.current.path);
+        showActiveTerminal();
+        render();
+        focusActive();
+      }
       break;
     case "next_chat":
       cycle(1);
@@ -558,6 +774,7 @@ function onMenu(id: string) {
     case "select_all": {
       const a = document.activeElement;
       if (a instanceof HTMLInputElement) a.select();
+      else if (activeExternal()) live.selectAll();
       else active?.term.selectAll();
       break;
     }
@@ -591,7 +808,14 @@ async function init() {
     c.term.write(`\r\n\x1b[2m[process exited${code}] — press Enter to restart\x1b[0m\r\n`);
     render();
   });
-  await listen("history-changed", () => void refreshHistory());
+  await listen("history-changed", () => {
+    void refreshHistory();
+    void refreshExternal();
+  });
+  // Process list check for external sessions: every 5 s, only while focused.
+  window.setInterval(() => {
+    if (document.hasFocus() && !document.hidden) void refreshExternal();
+  }, 5000);
 
   window.addEventListener("focus", () => {
     const a = activeChat();
@@ -600,6 +824,7 @@ async function init() {
       render();
     }
     void refreshHistory();
+    void refreshExternal();
     focusActive();
   });
 
@@ -622,6 +847,7 @@ async function init() {
   render();
   if (S.projects[0]) await switchProject(S.projects[0].path);
   void checkClaude();
+  updater.start();
 }
 
 void init();

@@ -49,10 +49,18 @@ pub fn display_name(path: &str) -> String {
 impl Projects {
     pub fn load(dir: &Path) -> Self {
         let file = dir.join("state.json");
-        let store = std::fs::read(&file)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Store>(&b).ok())
-            .unwrap_or_default();
+        let store = match std::fs::read(&file) {
+            Ok(b) => match serde_json::from_slice::<Store>(&b) {
+                Ok(s) => s,
+                Err(_) => {
+                    // Keep the unreadable file for inspection instead of silently losing it.
+                    let aside = dir.join(format!("state.json.corrupt-{}", now_ms()));
+                    let _ = std::fs::rename(&file, aside);
+                    Store::default()
+                }
+            },
+            Err(_) => Store::default(),
+        };
         Projects {
             file,
             store: Mutex::new(store),
@@ -61,14 +69,13 @@ impl Projects {
 
     fn save(&self, store: &Store) {
         if let Some(dir) = self.file.parent() {
-            let _ = std::fs::create_dir_all(dir);
+            let _ = crate::fsutil::ensure_private_dir(dir);
         }
         let Ok(bytes) = serde_json::to_vec_pretty(store) else {
             return;
         };
-        let tmp = self.file.with_extension("json.tmp");
-        if std::fs::write(&tmp, bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, &self.file);
+        if let Err(e) = crate::fsutil::atomic_write(&self.file, &bytes, 0o600, || Ok(())) {
+            eprintln!("claude-deck: saving state failed: {e}");
         }
     }
 
@@ -151,5 +158,31 @@ mod tests {
             Some("My chat")
         );
         assert_eq!(p2.remove("/b/two").len(), 1);
+    }
+
+    #[test]
+    fn corrupt_state_is_set_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("state.json"), b"{ not json").unwrap();
+        let p = Projects::load(dir.path());
+        assert!(p.recent().is_empty());
+        let aside: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("state.json.corrupt-")
+            })
+            .collect();
+        assert_eq!(aside.len(), 1);
+        assert_eq!(std::fs::read(aside[0].path()).unwrap(), b"{ not json");
+        p.touch("/x");
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir.path().join("state.json"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 }

@@ -4,35 +4,71 @@ on:
   push:
     tags: ["v*"]
 
-permissions:
-  contents: write
+# Nothing is granted by default; the job asks for what it needs.
+permissions: {}
 
 jobs:
   release:
     runs-on: macos-latest
+    # Protect with required reviewers in Settings → Environments → release.
+    environment: release
+    permissions:
+      contents: write # create the (draft) release and upload assets
+      id-token: write # build provenance attestation
+      attestations: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # No dependency caches in the release job (cache poisoning resistance).
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
-          cache: npm
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master as of 2026-12
         with:
+          toolchain: 1.91.1
           targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-      - run: npm ci
-      - uses: tauri-apps/tauri-action@v0
+      # Lifecycle scripts are not needed: esbuild and the Tauri CLI ship their
+      # native binaries as optional platform packages.
+      - run: npm ci --ignore-scripts
+      - id: tauri
+        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Updater signatures (the public key is in src-tauri/tauri.conf.json).
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           tagName: ${{ github.ref_name }}
           releaseName: Claude Deck ${{ github.ref_name }}
           releaseBody: |
-            Universal macOS build (Apple Silicon + Intel). The app is not notarized:
-            right-click the app → Open on first launch, or run
-            `xattr -dr com.apple.quarantine "/Applications/Claude Deck.app"`.
+            Universal macOS build (Apple Silicon + Intel). Existing installs update themselves.
+            Verify downloads with SHA256SUMS.txt and `gh attestation verify` (see README).
+            The app is not notarized: on first install, right-click the app → Open.
+          # Published manually after review.
           releaseDraft: true
           prerelease: false
+          # latest.json for the in-app updater (v1 name of v0's includeUpdaterJson).
+          uploadUpdaterJson: true
           args: --target universal-apple-darwin
+      - name: Checksums
+        shell: bash
+        env:
+          ARTIFACTS: ${{ steps.tauri.outputs.artifactPaths }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          jq -r '.[]' <<<"$ARTIFACTS" | while IFS= read -r f; do
+            if [ -f "$f" ]; then cp "$f" release-assets/; fi
+          done
+          cd release-assets
+          shasum -a 256 -- * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: release-assets/SHA256SUMS.txt
+      - name: Upload SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: gh release upload "$TAG" release-assets/SHA256SUMS.txt --clobber --repo "$GITHUB_REPOSITORY"

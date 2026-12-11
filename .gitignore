@@ -5,3 +5,10 @@ src-tauri/target/
 src-tauri/gen/schemas/
 .DS_Store
 *.log
+# Secrets: never commit signing keys or env files
+*.key
+*.key.password
+*.pem
+*.p12
+.env*
+.tauri/

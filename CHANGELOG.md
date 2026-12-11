@@ -4,6 +4,73 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.2] - 2026-12-12
+
+### Added
+- **Automatic updates** from GitHub Releases (signed with the Tauri updater key). The app
+  checks 5 s after launch and every 6 hours; when an update is available, a banner at the
+  bottom of the sidebar offers "Restart to update" (with download progress, and a warning
+  if chats are still running) or "Later".
+- **Claude Deck → Check for Updates…** menu item.
+
+### Changed
+- Release workflow builds a universal release with `latest.json`, updater signatures,
+  `SHA256SUMS.txt` and a build-provenance attestation, as a draft to review before
+  publishing. GitHub Actions are pinned to commit SHAs (Node 24 majors).
+
+### Security
+- `claude` arguments are now built in Rust from a typed request (`--session-id=<uuid>` /
+  `--resume=<uuid>`). The webview can no longer pass arbitrary CLI flags.
+- Strict UUID validation for session ids and `[A-Za-z0-9-]{1,64}` for chat ids on every
+  command. Non-UUID transcript files are ignored.
+- Chats can only run in, and external-session commands only act on, folders in the
+  recent-projects list. New folders come only from the native folder picker, which now
+  runs in Rust.
+- "Take over" re-checks the external process's start time before sending SIGTERM.
+- Process control: only process groups are signalled (no single-pid fallback). The
+  delayed SIGKILL is skipped once a chat has been reaped. Spawning a chat is atomic.
+- Privacy: only `TERM_PROGRAM`, `TMUX`, `CLAUDE_DECK_CHAT` and `CLAUDE_DECK_SOCK` are kept
+  from other processes' environments. Other users' processes are never inspected, and
+  kernel path buffers are read with bounds.
+- Live view memory bounds: reads are capped per poll, over-long lines are dropped, a
+  replaced file restarts at the tail window, and file IO moved off the watcher thread.
+- `settings.json` writes:
+  - temp file with a random name, written with the original file mode (0600 when new),
+    fsync'd, then renamed (previous versions could widen it to 0644)
+  - symlinks preserved
+  - a one-time 0600 backup that is never overwritten
+  - concurrent-change detection with one retry
+  - numbers kept exactly (`arbitrary_precision`)
+  - Disable removes only the exact commands Deck wrote
+- `~/.claude-deck` and its subfolders are created 0700 and checked for ownership and
+  permissions. The helper is written without following symlinks. If its directory can't
+  be made private, the status socket is turned off and the UI shows a warning.
+- Status socket: each connection gets at most one 128-byte line and 500 ms.
+- `state.json` is written atomically (unique temp, fsync, 0600). A corrupt file is kept
+  as `state.json.corrupt-<ts>`.
+- Webview: least-privilege capabilities (http/https-only opener, message dialogs only,
+  updater check/install, process restart). Links open only for http(s) on Cmd+click,
+  including OSC 8 links. `freezePrototype` is on.
+- Updater requires the signed version (`requireSignedVersion`).
+- Added SECURITY.md, Dependabot, `cargo audit` in CI, and `.gitignore` patterns for key
+  files.
+
+## [0.1.1] - 2026-12-12
+
+### Added
+- **Chats running in other terminals**: Claude Code sessions of the current project that run
+  outside Claude Deck (iTerm, Terminal, VS Code, tmux, …) are listed under CHATS with a
+  terminal tag and a status icon derived from the transcript.
+- **Read-only live view** of such a session: renders the transcript (prompts, replies with
+  basic Markdown, collapsible tool calls and results) and follows new output as it is
+  written, with "Jump to latest" when you have scrolled up.
+- **Take over**: after confirmation, stops the external `claude` process (SIGTERM, waits up
+  to 3 s) and resumes the same session in a Claude Deck chat.
+
+### Fixed
+- Clicking a History entry whose session is running in another terminal no longer starts
+  a second copy of it; the live view opens instead.
+
 ## [0.1.0] - 2026-12-11
 
 ### Added
