@@ -453,7 +453,11 @@ fn pty_kill(st: State<AppState>, chat_id: String) {
 }
 
 /// Transcript path of a session of an allowed project.
-fn session_transcript(st: &AppState, project: &str, session_id: &str) -> Result<(PathBuf, PathBuf), String> {
+fn session_transcript(
+    st: &AppState,
+    project: &str,
+    session_id: &str,
+) -> Result<(PathBuf, PathBuf), String> {
     validate::require_uuid(session_id)?;
     let canon = allowed_project(st, project)?;
     let path = history::project_sessions_dir(&st.claude_projects, project)
@@ -461,7 +465,11 @@ fn session_transcript(st: &AppState, project: &str, session_id: &str) -> Result<
     Ok((canon, path))
 }
 
-fn cached_summary(st: &AppState, canon: &Path, path: &Path) -> Result<insight::ChatSummary, String> {
+fn cached_summary(
+    st: &AppState,
+    canon: &Path,
+    path: &Path,
+) -> Result<insight::ChatSummary, String> {
     let md = std::fs::metadata(path).map_err(|e| format!("no transcript yet: {e}"))?;
     let key = (md.len(), md.modified().unwrap_or(std::time::UNIX_EPOCH));
     if let Some((len, mt, s)) = st.summaries.lock().unwrap().get(path) {
@@ -538,7 +546,12 @@ fn approval_decide(
     choice: approvals::Choice,
     message: Option<String>,
 ) -> Result<(), String> {
-    let message = message.map(|m| m.chars().filter(|c| !c.is_control() || *c == '\n').take(2000).collect());
+    let message = message.map(|m| {
+        m.chars()
+            .filter(|c| !c.is_control() || *c == '\n')
+            .take(2000)
+            .collect()
+    });
     st.approvals.decide(&id, choice, message)
 }
 

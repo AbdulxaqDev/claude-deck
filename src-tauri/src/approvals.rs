@@ -133,12 +133,13 @@ impl Approvals {
                         continue; // dropped: the hook falls back to the terminal
                     }
                     let (me2, n, g) = (me.clone(), on_new.clone(), on_gone.clone());
-                    let spawned = std::thread::Builder::new()
-                        .name("approval".into())
-                        .spawn(move || {
-                            me2.serve(s, &*n, &*g);
-                            me2.conns.fetch_sub(1, Ordering::SeqCst);
-                        });
+                    let spawned =
+                        std::thread::Builder::new()
+                            .name("approval".into())
+                            .spawn(move || {
+                                me2.serve(s, &*n, &*g);
+                                me2.conns.fetch_sub(1, Ordering::SeqCst);
+                            });
                     if spawned.is_err() {
                         me.conns.fetch_sub(1, Ordering::SeqCst);
                     }
@@ -148,8 +149,12 @@ impl Approvals {
     }
 
     fn serve(&self, mut s: UnixStream, on_new: &dyn Fn(PermRequest), on_gone: &dyn Fn(String)) {
-        let Some(line) = read_request(&mut s) else { return };
-        let Some((req, suggestions)) = parse_request(&line) else { return };
+        let Some(line) = read_request(&mut s) else {
+            return;
+        };
+        let Some((req, suggestions)) = parse_request(&line) else {
+            return;
+        };
         let id = req.id.clone();
         let (tx, rx) = mpsc::channel();
         self.pending.lock().unwrap().insert(
@@ -230,11 +235,7 @@ fn now_ms() -> u64 {
 
 fn new_id() -> String {
     static SEQ: AtomicUsize = AtomicUsize::new(0);
-    format!(
-        "p{}-{}",
-        now_ms(),
-        SEQ.fetch_add(1, Ordering::SeqCst)
-    )
+    format!("p{}-{}", now_ms(), SEQ.fetch_add(1, Ordering::SeqCst))
 }
 
 /// `{"chat": "<chat id>", "payload": <hook stdin JSON>}`
@@ -245,7 +246,12 @@ pub fn parse_request(line: &str) -> Option<(PermRequest, Value)> {
         return None;
     }
     let p = v.get("payload")?;
-    let tool = p.get("tool_name")?.as_str()?.chars().take(200).collect::<String>();
+    let tool = p
+        .get("tool_name")?
+        .as_str()?
+        .chars()
+        .take(200)
+        .collect::<String>();
     let input = p.get("tool_input").cloned().unwrap_or(Value::Null);
     let suggestions = p
         .get("permission_suggestions")
@@ -281,7 +287,9 @@ pub fn parse_request(line: &str) -> Option<(PermRequest, Value)> {
 
 /// Readable lines for permission_suggestions, e.g. "Allow Bash(npm test:*) (session)".
 fn describe_suggestions(s: &Value) -> Vec<String> {
-    let Some(arr) = s.as_array() else { return vec![] };
+    let Some(arr) = s.as_array() else {
+        return vec![];
+    };
     let mut out = Vec::new();
     for sug in arr.iter().take(10) {
         let dest = sug
@@ -310,7 +318,9 @@ fn describe_suggestions(s: &Value) -> Vec<String> {
             })
             .unwrap_or_default();
         let text = match sug.get("type").and_then(Value::as_str) {
-            Some("addRules") if !rules.is_empty() => format!("Always allow {}{dest}", rules.join(", ")),
+            Some("addRules") if !rules.is_empty() => {
+                format!("Always allow {}{dest}", rules.join(", "))
+            }
             Some("setMode") => match sug.get("mode").and_then(Value::as_str) {
                 Some("acceptEdits") => format!("Accept all edits{dest}"),
                 Some(m) => format!("Switch to {m} mode{dest}"),
@@ -384,7 +394,9 @@ fn ask_app(payload: &str, sock: &Path, chat: &str) -> Option<String> {
     s.write_all(line.as_bytes()).ok()?;
     s.write_all(b"\n").ok()?;
     let mut reply = String::new();
-    BufReader::new(s.take(64 * 1024)).read_line(&mut reply).ok()?;
+    BufReader::new(s.take(64 * 1024))
+        .read_line(&mut reply)
+        .ok()?;
     let reply = reply.trim();
     serde_json::from_str::<Value>(reply).ok()?;
     Some(reply.to_string())
@@ -417,7 +429,10 @@ mod tests {
         assert_eq!(r.chat_id, "chat-1");
         assert_eq!(r.tool_name, "Bash");
         assert!(r.summary.contains("npm test"), "{}", r.summary);
-        assert_eq!(r.always, vec!["Always allow Bash(npm test:*) in this project"]);
+        assert_eq!(
+            r.always,
+            vec!["Always allow Bash(npm test:*) in this project"]
+        );
         assert!(sug.is_array());
         assert!(parse_request("{}").is_none());
         assert!(parse_request(&payload("Bash").replace("chat-1", "a/b")).is_none());
@@ -428,10 +443,18 @@ mod tests {
         let sug = json!([{ "type": "setMode", "mode": "acceptEdits", "destination": "session" }]);
         assert_eq!(hook_output(Choice::Terminal, None, &sug), "");
         let a: Value = serde_json::from_str(&hook_output(Choice::Allow, None, &sug)).unwrap();
-        assert_eq!(a["hookSpecificOutput"]["decision"], json!({ "behavior": "allow" }));
-        let aa: Value = serde_json::from_str(&hook_output(Choice::AllowAlways, None, &sug)).unwrap();
-        assert_eq!(aa["hookSpecificOutput"]["decision"]["updatedPermissions"], sug);
-        let d: Value = serde_json::from_str(&hook_output(Choice::Deny, Some("use yarn"), &sug)).unwrap();
+        assert_eq!(
+            a["hookSpecificOutput"]["decision"],
+            json!({ "behavior": "allow" })
+        );
+        let aa: Value =
+            serde_json::from_str(&hook_output(Choice::AllowAlways, None, &sug)).unwrap();
+        assert_eq!(
+            aa["hookSpecificOutput"]["decision"]["updatedPermissions"],
+            sug
+        );
+        let d: Value =
+            serde_json::from_str(&hook_output(Choice::Deny, Some("use yarn"), &sug)).unwrap();
         assert_eq!(d["hookSpecificOutput"]["decision"]["behavior"], "deny");
         assert!(d["hookSpecificOutput"]["decision"]["message"]
             .as_str()
@@ -478,7 +501,8 @@ mod tests {
         assert!(ap.list().is_empty());
 
         // The hook client: deny with a reason, then "answer in terminal" (no output).
-        let payload = json!({ "tool_name": "Bash", "tool_input": { "command": "rm -rf x" } }).to_string();
+        let payload =
+            json!({ "tool_name": "Bash", "tool_input": { "command": "rm -rf x" } }).to_string();
         let (p2, path2) = (payload.clone(), path.clone());
         let t = std::thread::spawn(move || ask_app(&p2, &path2, "chat-2"));
         let req = nrx.recv_timeout(Duration::from_secs(3)).unwrap();
