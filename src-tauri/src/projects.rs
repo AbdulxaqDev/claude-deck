@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_RECENT: usize = 20;
 const MAX_CHAT_NAMES: usize = 2000;
+const MAX_DISMISSED: usize = 2000;
 const MAX_OPEN_CHATS: usize = 50;
 const MAX_QUEUE: usize = 20;
 const MAX_TASK: usize = 4000;
@@ -43,6 +44,8 @@ pub struct Store {
     pub chat_names: HashMap<String, String>,
     pub hooks_prompt_dismissed: bool,
     pub open_chats: Vec<OpenChat>,
+    /// "Not mentioned" items the user has dealt with, oldest first.
+    pub dismissed: Vec<String>,
 }
 
 pub struct Projects {
@@ -140,6 +143,22 @@ impl Projects {
             s.chat_names
                 .insert(session_id.to_string(), name.trim().to_string());
         }
+        self.save(&s);
+    }
+
+    pub fn dismissed(&self) -> Vec<String> {
+        self.store.lock().unwrap().dismissed.clone()
+    }
+
+    pub fn dismiss(&self, ids: Vec<String>) {
+        let mut s = self.store.lock().unwrap();
+        for id in ids {
+            if id.len() <= 200 && !s.dismissed.contains(&id) {
+                s.dismissed.push(id);
+            }
+        }
+        let extra = s.dismissed.len().saturating_sub(MAX_DISMISSED);
+        s.dismissed.drain(..extra);
         self.save(&s);
     }
 

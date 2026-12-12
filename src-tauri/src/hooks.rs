@@ -597,6 +597,25 @@ mod tests {
         let recv = || rx.recv_timeout(Duration::from_secs(3)).unwrap().1;
         run(Some("running"), "{}", true);
         assert_eq!(recv(), "running");
+        // A submitted prompt starts a turn; large tool results are drained unread.
+        run(
+            Some("running"),
+            r#"{"hook_event_name":"UserPromptSubmit","prompt":"say \"hook_event_name\": \"Stop\""}"#,
+            true,
+        );
+        assert_eq!(recv(), "prompt");
+        run(
+            Some("running"),
+            r#"{"hook_event_name":"PostToolUse","tool_input":{"hook_event_name":"UserPromptSubmit"}}"#,
+            true,
+        );
+        assert_eq!(recv(), "running");
+        let big = format!(
+            r#"{{"hook_event_name":"PostToolUse","x":"{}"}}"#,
+            "y".repeat(2_000_000)
+        );
+        run(Some("running"), &big, true);
+        assert_eq!(recv(), "running");
         run(
             Some("notification"),
             r#"{"hook_event_name":"Notification","notification_type":"permission_prompt"}"#,

@@ -79,7 +79,7 @@ pub struct Proof {
 // ---------------------------------------------------------------- shell parsing
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Sep {
+pub enum Sep {
     And,
     Or,
     Pipe,
@@ -90,7 +90,7 @@ enum Sep {
 
 /// Splits a shell command into (segment, separator after it). Quotes, escapes,
 /// `$(…)`, comments and heredoc bodies are never split or treated as commands.
-fn split(cmd: &str) -> Vec<(String, Sep)> {
+pub fn split(cmd: &str) -> Vec<(String, Sep)> {
     let c: Vec<char> = cmd.chars().collect();
     let mut out: Vec<(String, Sep)> = Vec::new();
     let mut cur = String::new();
@@ -225,7 +225,7 @@ fn split(cmd: &str) -> Vec<(String, Sep)> {
     out
 }
 
-fn words(seg: &str) -> Vec<String> {
+pub fn words(seg: &str) -> Vec<String> {
     seg.trim_start_matches(['(', '{', ' '])
         .split_whitespace()
         .map(|w| w.trim_matches(['"', '\'', ')']).to_string())
@@ -277,6 +277,9 @@ fn classify(seg: &str) -> Option<Kind> {
                 | "--version"
                 | "--no-run"
                 | "--collect-only"
+                | "--fixtures"
+                | "--markers"
+                | "--setup-plan"
                 | "--list"
                 | "--watch"
                 | "--co"
@@ -361,7 +364,19 @@ fn classify(seg: &str) -> Option<Kind> {
             _ => None,
         },
         "xcodebuild" | "mvn" | "mvnw" | "gradle" | "gradlew" | "make" | "just" | "bazel" => {
-            if flag("-n") || (prog.starts_with("gradle") && flag("-m")) {
+            // Dry runs, and flags that hide failures.
+            let hides = |w: &String| {
+                (prog == "make"
+                    && w.starts_with('-')
+                    && !w.starts_with("--")
+                    && w.contains(['n', 'i', 'k']))
+                    || matches!(
+                        w.as_str(),
+                        "--ignore-errors" | "--keep-going" | "-fn" | "--fail-never"
+                    )
+                    || (w.contains("test.failure.ignore") && !w.ends_with("=false"))
+            };
+            if ws.iter().any(hides) || flag("-n") || (prog.starts_with("gradle") && flag("-m")) {
                 return None;
             }
             // `gradle build -x test` leaves the tests out; `-scheme test` is a name.
@@ -730,7 +745,22 @@ fn evaluate(cmd: &str, ok: Option<bool>, output: &str) -> Vec<(Kind, Outcome, Op
                     Some("echo" | "printf")
                 ))
     });
-    let whole = complete_summary(output) && !filtered;
+    // Nothing else in the command may have printed a summary of its own.
+    let silent = segs.iter().enumerate().all(|(i, (s, _))| {
+        let w = words(s);
+        let piped = i > 0 && segs[i - 1].1 == Sep::Pipe;
+        kinds[i].is_some()
+            || match w.first().map_or("", String::as_str) {
+                "cd" | "export" | "set" | "true" | "mkdir" | "sleep" => true,
+                "tail" | "tee" | "cat" => piped,
+                "echo" | "printf" => {
+                    let t = s.replace("$?", "").replace("${PIPESTATUS[0]}", "");
+                    !t.contains(['$', '`']) && !t.contains("pass")
+                }
+                _ => false,
+            }
+    });
+    let whole = complete_summary(output) && !filtered && silent;
     let mut out = Vec::new();
     for (i, kind) in kinds.iter().enumerate() {
         let Some(kind) = *kind else { continue };
@@ -765,6 +795,11 @@ fn evaluate(cmd: &str, ok: Option<bool>, output: &str) -> Vec<(Kind, Outcome, Op
             Some(false) if only_checks => Some(Outcome::Failed),
             _ => None,
         };
+        // Its own output went elsewhere, so a printed summary isn't from it.
+        let redirected = seg
+            .replace("2>&1", "")
+            .replace("2>/dev/null", "")
+            .contains('>');
         let is_test = kind == Kind::Test;
         // With several test commands a shared summary can't be attributed.
         let sole_test = is_test && tests == 1;
@@ -782,7 +817,13 @@ fn evaluate(cmd: &str, ok: Option<bool>, output: &str) -> Vec<(Kind, Outcome, Op
             None if ok.is_none() => Outcome::Unclear,
             None if failed.is_some_and(|n| n > 0) && (sole_test || sole_check) => Outcome::Failed,
             None if !is_test && sole_check && printed_success(output) => Outcome::Passed,
-            None if sole_test && whole && !control && passed.is_some_and(|n| n > 0) => {
+            None if sole_test
+                && whole
+                && only_checks
+                && !redirected
+                && !control
+                && passed.is_some_and(|n| n > 0) =>
+            {
                 Outcome::Passed
             }
             None => Outcome::Unclear,
@@ -1282,6 +1323,42 @@ mod tests {
                 Failed,
             ),
             ("npm run build | tail -1", Some(true), "", Unclear),
+            (
+                "node x.js; npm test >/dev/null 2>&1 || true",
+                Some(true),
+                "test result: ok. 42 passed; 0 failed",
+                Unclear,
+            ),
+            (
+                "npm test > log || true",
+                Some(true),
+                "test result: ok. 42 passed; 0 failed",
+                Unclear,
+            ),
+            (
+                "tail -3 old.log; npm test | tail -n 0",
+                Some(true),
+                "test result: ok. 4 passed; 0 failed",
+                Unclear,
+            ),
+            (
+                ". ./env.sh; cargo test || true",
+                Some(true),
+                "test result: ok. 4 passed; 0 failed",
+                Unclear,
+            ),
+            (
+                "echo \"$OLD\"; cargo test || true",
+                Some(true),
+                "test result: ok. 4 passed; 0 failed",
+                Unclear,
+            ),
+            (
+                "cargo test | tail -5; echo \"exit $?\"",
+                Some(true),
+                "test result: ok. 4 passed; 0 failed",
+                Passed,
+            ),
             // Nothing ran.
             (
                 "cargo test nope",
@@ -1636,6 +1713,12 @@ mod tests {
             "cd web # && npm test",
             "git commit -m \"$(cat <<'EOF'\nAdd \"lint && npm test\" script\nEOF\n)\"",
             "npx jest --listTests",
+            "pytest --fixtures",
+            "make -i test",
+            "make -ik test",
+            "make --ignore-errors test",
+            "mvn -fn test",
+            "mvn test -Dmaven.test.failure.ignore=true",
             "pytest --co -q",
             "make -n test",
             "./gradlew test --dry-run",

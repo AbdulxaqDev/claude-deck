@@ -15,25 +15,30 @@
 [ -n "$CLAUDE_DECK_SOCK" ] && [ -n "$CLAUDE_DECK_CHAT" ] || exit 0
 [ -S "$CLAUDE_DECK_SOCK" ] || exit 0
 
-field() { # field <json> <key>  -> first string value of "key"
-  printf '%s' "$1" | tr -d '\n' | sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\"\([A-Za-z_]*\)\".*/\1/p" | head -n 1
+field() { # field <json> <key>  -> FIRST string value of "key" (later ones may be tool input)
+  printf '%s' "$1" | tr -d '\n' | grep -oE "\"$2\"[[:space:]]*:[[:space:]]*\"[A-Za-z_]*\"" | head -n 1 | sed 's/.*"\([A-Za-z_]*\)"$/\1/'
 }
 
 st="${1:-auto}"
 if [ "$st" = permission ]; then
-  ( printf '%s waiting\n' "$CLAUDE_DECK_CHAT" | nc -U -w 1 "$CLAUDE_DECK_SOCK" ) </dev/null >/dev/null 2>&1 &
+  ( printf '%s asking\n' "$CLAUDE_DECK_CHAT" | nc -U -w 1 "$CLAUDE_DECK_SOCK" ) </dev/null >/dev/null 2>&1 &
   [ -n "$CLAUDE_DECK_APP" ] && [ -x "$CLAUDE_DECK_APP" ] && [ -S "$CLAUDE_DECK_PERM_SOCK" ] || { cat >/dev/null 2>&1; exit 0; }
   "$CLAUDE_DECK_APP" --deck-permission-hook 2>/dev/null
   exit 0
 fi
 case "$st" in
-  running|waiting|done|rest|idle|clear)
+  running)
+    # A prompt the user submitted starts a turn; a finished tool only continues one.
+    start=$(head -c 4096 2>/dev/null; cat >/dev/null 2>&1)
+    [ "$(field "$start" hook_event_name)" = UserPromptSubmit ] && st=prompt ;;
+  waiting|done|rest|idle|clear)
     cat >/dev/null 2>&1 ;;
   notification|auto)
     payload=$(cat 2>/dev/null)
     if [ "$st" = auto ]; then
       case "$(field "$payload" hook_event_name)" in
-        UserPromptSubmit|PreToolUse|PostToolUse) st=running ;;
+        UserPromptSubmit) st=prompt ;;
+        PreToolUse|PostToolUse) st=running ;;
         Stop) st=done ;;
         SessionStart) st=idle ;;
         SessionEnd) st=clear ;;

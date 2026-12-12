@@ -3,6 +3,7 @@
 import { h } from "./dom";
 import type { ChatSummary } from "./review";
 import { proofLabel } from "./trust";
+import { openUnsaid, seriousUnsaid, unsaidText } from "./unsaid";
 
 export const MAX_QUEUE = 20;
 
@@ -25,10 +26,12 @@ export interface QueueActions {
 }
 
 /** Why the next task must not be sent automatically; null if it may be. */
-export function holdReason(s: ChatSummary, gate: boolean): string | null {
+export function holdReason(s: ChatSummary, gate: boolean, dismissed: Set<string>): string | null {
   const reply = s.lastAssistant ?? "";
   if (/^API Error|\bhit your .*limit/i.test(reply)) return "Claude stopped with an error or a usage limit";
   if (s.asksQuestion || /\bplease confirm\b|\bwaiting for (your|you)\b/i.test(reply)) return "Claude asked you a question";
+  const bad = gate && seriousUnsaid(openUnsaid(s.unsaid, s.updatedMs, dismissed));
+  if (bad) return `Claude didn't mention: ${unsaidText(bad)}`;
   if (gate && s.proof.verdict !== "passed" && s.proof.verdict !== "idle") {
     return `Proof check: ${proofLabel(s.proof)?.text.toLowerCase() ?? "not passed"}`;
   }

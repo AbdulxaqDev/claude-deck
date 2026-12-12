@@ -359,3 +359,14 @@ button.icon:hover { background: var(--bg-hover); color: var(--fg); }
 .past-row:hover { background: var(--bg-hover); }
 .past-row .label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .past-row .proof-chip { flex: none; }
+
+/* ---------- not mentioned ---------- */
+.unsaid { border: 1px solid #54451f; background: #24211a; }
+.desk-card .unsaid { margin: 10px 0 0 22px; padding: 10px 12px; border-radius: 8px; }
+.unsaid-head { color: #e6b450; font-weight: 600; margin-bottom: 3px; }
+.unsaid-row { padding: 3px 0; line-height: 1.45; word-break: break-word; user-select: text; -webkit-user-select: text; }
+.unsaid-row::before { content: "•"; color: #e6b450; margin-right: 8px; }
+.unsaid-actions { display: flex; gap: 8px; margin-top: 8px; }
+.unsaid-actions .btn { padding: 4px 11px; font-size: 12px; }
+.unsaid-row.serious { color: #ffb4b4; font-weight: 600; }
+.unsaid-row.serious::before { color: var(--red); }

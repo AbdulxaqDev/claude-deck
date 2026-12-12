@@ -4,6 +4,23 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-12-12
+
+### Added
+- **Not mentioned**: lists important things Claude did but left out of its report (deleted
+  or skipped tests, new packages, pushes, changes outside the project, discarded work,
+  silenced warnings and more), with "Ask why" and "That's fine". Serious ones pause the task
+  queue.
+- Messages you send while Claude is working now count as your latest request.
+- The proof check says when another open chat changed code after the tests passed.
+
+### Security
+- Review compares files outside the repository, so a hostile project can't run commands
+  through its git configuration (0.4.0 blocked only some of the ways).
+- A permission or other menu left open in a chat's terminal stays protected until you
+  answer it there. In 0.4.0, background work could make Deck think the menu had closed.
+- File names are cleaned before they are shown or quoted in messages to Claude.
+
 ## [0.4.0] - 2026-12-12
 
 Includes everything from 0.3.0, which was tagged but never released. **Please update:** it

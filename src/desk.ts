@@ -2,6 +2,7 @@
 // All user/Claude text goes through textContent or the escaping Markdown renderer.
 import { clickable, h, remembered } from "./dom";
 import { renderMarkdown } from "./liveview";
+import { unsaidCard, whyRequest, type Unsaid } from "./unsaid";
 import { proofChip, proofTone, unproven, type Collision, type Proof } from "./trust";
 import { relTime, statusIcon, type ChatStatus } from "./sidebar";
 
@@ -35,6 +36,8 @@ export interface DeskChat {
   lastAssistant: string | null;
   files: number;
   proof: Proof | null;
+  /** Open "not mentioned" items. */
+  unsaid: Unsaid[];
   queued: number;
   /** Why the task queue stopped. */
   blocked: string | null;
@@ -52,6 +55,7 @@ export interface DeskActions {
   sendNext(chatId: string): void;
   warnBoth(c: Collision): void;
   openSetup(): void;
+  dismiss(ids: string[]): void;
   dismissCollision(c: Collision): void;
 }
 
@@ -108,8 +112,9 @@ export function permCard(p: PermRequest, a: Pick<DeskActions, "decide">): HTMLEl
   if (p.description) t.appendChild(h("div", "perm-desc", `Claude says: ${p.description}`));
   // The full request is always visible: a summary could hide the dangerous part.
   const pre = card.appendChild(h("pre", "perm-detail", p.detail));
-  const lines = p.detail.split("\n").length;
-  if (lines > 12) card.appendChild(h("div", "perm-more", `${lines} lines — scroll to see everything before you allow it`));
+  const more = card.appendChild(h("div", "perm-more", "There is more: scroll to see everything before you allow it"));
+  more.hidden = true;
+  new ResizeObserver(() => (more.hidden = pre.scrollHeight <= pre.clientHeight + 2)).observe(pre);
   if (p.cut) card.appendChild(h("div", "perm-more", "This request is too long to show in full. Answer it in the terminal."));
   pre.tabIndex = 0;
   const reason = h("input", "perm-reason");
@@ -239,6 +244,8 @@ export class Desk {
       if (chip) why.append(" ", chip);
       if (c.proof && unproven(c.proof)) card.appendChild(h("div", "desk-why proof-claim", "Claude says the tests pass, but the record doesn't prove it."));
       if (c.lastAssistant) card.appendChild(this.report(c.lastAssistant, c.id));
+      const un = unsaidCard(c.unsaid, "", c.tag ? null : (shown) => this.a.reply(c.id, whyRequest(shown)), (ids) => this.a.dismiss(ids));
+      if (un) card.appendChild(un);
     }
     if (c.blocked) card.appendChild(h("div", "desk-why proof-claim", `${c.queued} task${c.queued === 1 ? "" : "s"} waiting. ${c.blocked}.`));
     const actions = card.appendChild(h("div", "desk-actions"));

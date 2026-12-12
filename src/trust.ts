@@ -1,7 +1,7 @@
 // Proof check (did the tests really pass?) and collisions (two chats changing
 // the same file). Verdicts come from Rust; this renders and explains them.
 
-import { clickable, h } from "./dom";
+import { clickable, h, quoted } from "./dom";
 
 export type Verdict = "idle" | "unchecked" | "failed" | "stale" | "unclear" | "noTests" | "passed";
 
@@ -74,7 +74,8 @@ export function proofChip(p: Proof): HTMLElement | null {
 /** True when the reply says tests pass but the record doesn't back it up. */
 export const unproven = (p: Proof) => p.claimsPass && p.verdict !== "passed" && p.verdict !== "idle";
 
-export function proofCard(p: Proof, prove: (() => void) | null): HTMLElement | null {
+/** `others`: chats that changed code in the project after these tests passed. */
+export function proofCard(p: Proof, others: string[], prove: (() => void) | null): HTMLElement | null {
   const l = proofLabel(p);
   if (!l) return null;
   const card = h("div", `rv-card proof ${l.tone}`);
@@ -83,6 +84,9 @@ export function proofCard(p: Proof, prove: (() => void) | null): HTMLElement | n
   top.appendChild(proofChip(p)!);
   if (unproven(p)) card.appendChild(h("div", "proof-claim", "Claude says the tests pass, but the record doesn't prove it."));
   card.appendChild(h("div", "rv-text", EXPLAIN[p.verdict]));
+  if (others.length) {
+    card.appendChild(h("div", "proof-claim", `Since then, ${others.map((n) => `“${n}”`).join(" and ")} changed code in this project. Test again to be sure.`));
+  }
   for (const c of p.checks) {
     const row = card.appendChild(h("div", `proof-row ${c.stale ? "stale" : c.outcome}`));
     row.appendChild(h("span", "mark", c.stale ? "↻" : { passed: "✓", failed: "✕", unclear: "?" }[c.outcome]));
@@ -91,7 +95,7 @@ export function proofCard(p: Proof, prove: (() => void) | null): HTMLElement | n
     cmd.title = c.command;
     row.appendChild(h("span", "what", c.stale ? "outdated" : c.outcome));
   }
-  if (prove && p.verdict !== "passed") {
+  if (prove && (p.verdict !== "passed" || others.length)) {
     const b = card.appendChild(h("button", "btn", "Ask Claude to prove it"));
     b.title = PROVE_REQUEST;
     b.onclick = prove;
@@ -172,7 +176,7 @@ export function settle(c: Collision, done: Set<string>) {
 
 export function collisionMessage(other: string, files: string[]): string {
   return (
-    `Heads-up (via Claude Deck): the chat “${other}” is working in the same folder and also changed: ${files.slice(0, 20).join(", ")}. ` +
+    `Heads-up (via Claude Deck): the chat ${quoted(other)} is working in the same folder and also changed: ${files.slice(0, 20).map(quoted).join(", ")}. ` +
     "Re-read these files before you edit them again, keep its changes, and don't revert work you didn't do. " +
     "If your changes conflict with its changes, stop and tell me."
   );

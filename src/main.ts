@@ -11,6 +11,7 @@ import { getCurrentWindow, UserAttentionType } from "@tauri-apps/api/window";
 import { Desk, notePerms, permCard, type Choice, type DeskChat, type PermRequest, type RecapProject, type RecapSession } from "./desk";
 import { holdReason, MAX_QUEUE, type QueueActions, type QueueView } from "./queue";
 import { collisionMessage, findCollisions, pastCard, proofLabel, proofTone, PROVE_REQUEST, settle, type Collision } from "./trust";
+import { important, openUnsaid } from "./unsaid";
 import { ReviewPanel, type ChatSummary, type ReviewTarget } from "./review";
 import {
   Sidebar,
@@ -43,6 +44,19 @@ interface Chat {
   turnMs: number;
   /** The user has typed something in the terminal prompt without sending it. */
   draft: boolean;
+  /** Permission prompts and questions open in the terminal. Only the user's own
+   *  keys there lower this: nothing Claude or a hook reports may. */
+  asks: number;
+  /** Answers the user typed while Deck was showing the same request. */
+  answered: number;
+  /** When Deck last received a permission request of this chat. */
+  requestMs: number;
+  /** Levels of a menu the user may have opened (/model, Esc Esc, …). */
+  menu: number;
+  /** The line being typed: plain text, a command, or edited so it could be either. */
+  line: "text" | "command" | "unsure";
+  /** The last line sent was a command, so a new turn doesn't mean its menu closed. */
+  command: boolean;
   lastKey: string;
   queue: string[];
   gate: boolean;
@@ -116,6 +130,8 @@ const S = {
   /** Transcript summaries by session id. */
   summaries: new Map<string, ChatSummary>(),
   reviewOpen: false,
+  /** "Not mentioned" items the user has dealt with. */
+  dismissed: new Set<string>(),
   collisions: [] as Collision[],
   /** Collisions the user dismissed or already passed on, by key. */
   collisionsDone: new Set<string>(),
@@ -190,6 +206,7 @@ const desk = new Desk($("desk-view"), {
   sendNext: (id) => void sendNext(id),
   warnBoth: (c) => void warnBoth(c),
   openSetup: () => void openHooksModal(),
+  dismiss: (ids) => dismissUnsaid(ids),
   dismissCollision: (c) => {
     settle(c, S.collisionsDone);
     render();
@@ -204,6 +221,9 @@ const review = new ReviewPanel($("review"), {
   send: (key, text) => sendToChat(key, text),
   close: () => setReview(false),
   queue: (key) => queueFor(key),
+  dismissed: S.dismissed,
+  dismiss: (ids) => dismissUnsaid(ids),
+  changedSince: (key, ms) => changedSince(key, ms),
 });
 
 // ---------------------------------------------------------------- helpers
@@ -266,6 +286,27 @@ function currentCollisions(): Collision[] {
       .filter((e) => !e.ended)
       .map((e) => ({ id: EXT + e.sessionId, name: e.title, projectName: S.current?.name ?? "", canSend: false, files: files(e.sessionId) })),
   ], S.collisionsDone);
+}
+
+function dismissUnsaid(ids: string[]) {
+  for (const id of ids) S.dismissed.add(id);
+  void invoke("dismiss", { ids }).catch(() => {});
+  render();
+  review.redraw();
+}
+
+/** Other open chats of the same project that changed code after `ms`. */
+function changedSince(key: string, ms: number): string[] {
+  const all = [
+    ...S.chats.map((c) => ({ id: c.id, name: c.name, project: c.project, sessionId: c.sessionId })),
+    ...S.external.map((e) => ({ id: EXT + e.sessionId, name: e.title, project: S.current?.path, sessionId: e.sessionId })),
+  ];
+  const me = all.find((c) => c.id === key);
+  if (!me) return [];
+  return all
+    .filter((c) => c !== me && c.project === me.project)
+    .filter((c) => S.summaries.get(c.sessionId)?.files.some((f) => f.rel && !/\.(md|txt|png|jpe?g|gif|svg)$/i.test(f.rel) && (f.lastMs ?? 0) > ms))
+    .map((c) => c.name);
 }
 
 function collisionNote(id: string): string | null {
@@ -392,6 +433,7 @@ function deskChats(): DeskChat[] {
       lastAssistant: s?.lastAssistant ?? null,
       files: s?.files.length ?? 0,
       proof: s?.proof ?? null,
+      unsaid: s ? important(openUnsaid(s.unsaid, s.updatedMs, S.dismissed)) : [],
       queued: c.queue.length,
       blocked: c.blocked,
       updatedMs: s?.updatedMs ?? null,
@@ -413,6 +455,7 @@ function deskChats(): DeskChat[] {
         lastAssistant: s?.lastAssistant ?? null,
         files: s?.files.length ?? 0,
         proof: s?.proof ?? null,
+        unsaid: s ? important(openUnsaid(s.unsaid, s.updatedMs, S.dismissed)) : [],
         queued: 0,
         blocked: null,
         updatedMs: s?.updatedMs ?? e.mtimeMs,
@@ -538,7 +581,8 @@ async function decide(id: string, choice: Choice, msg?: string) {
   try {
     await invoke("approval_decide", { id, choice, message: msg ?? null });
     const c = p && chatById(p.chatId);
-    if (c && choice !== "terminal") c.status = "running";
+    if (c && choice === "terminal") c.asks++;
+    else if (c && !c.asks) c.status = "running";
   } catch {
     /* already answered or cancelled */
   }
@@ -564,6 +608,8 @@ function toast(text: string) {
  *  that is open in the terminal, so only a finished, idle prompt is safe. */
 function sendProblem(c: Chat): string | null {
   if (hasPerm(c) || c.status === "waiting") return "It is waiting for an answer in its terminal";
+  if (c.asks) return "It is waiting for an answer in its terminal";
+  if (c.menu) return "A command you typed may have left a menu open in its terminal. Press Esc there once Claude is idle";
   if (c.sending || c.status === "running") return "Claude is still working";
   if (c.status === null) {
     return S.hooks?.enabled ? "Claude is still starting" : "Deck can't tell if it is safe to type there. Turn on live status (Setup, bottom left)";
@@ -573,14 +619,51 @@ function sendProblem(c: Chat): string | null {
 }
 const DRAFT = "Its prompt has text you haven't sent yet";
 
-/** Follow keyboard input to know if unsent text may be in Claude's prompt. */
+/** Follow the user's keys to know what may be open or unsent in Claude's prompt. */
 function trackDraft(c: Chat, data: string) {
-  if (c.status === "waiting" || hasPerm(c)) return; // answering a menu
-  const recall = ["\x1b[A", "\x1b[B", "\x1bOA", "\x1bOB", "\x10", "\x0e", "\x19"]; // history keys, yank
-  if (data === "\r") c.draft = c.lastKey === "\\"; // backslash + Enter is a new line
-  else if (data === "\x03") c.draft = false;
-  else if (recall.includes(data) || data.startsWith("\x1b[200~") || (data >= " " && data !== "\x7f")) c.draft = true;
+  const enter = data === "\r";
+  const esc = data === "\x1b";
+  const ctrlC = data === "\x03";
+  const answer = enter || esc || ctrlC || /^[1-9]$/.test(data);
+  if (hasPerm(c)) {
+    if (answer) c.answered = esc || ctrlC ? Infinity : c.answered + 1;
+    return;
+  }
+  if (c.asks) {
+    if (!answer) return;
+    c.asks--;
+    if (!c.asks && c.status === "waiting" && !esc && !ctrlC) {
+      c.status = "running";
+      render();
+    }
+    return;
+  }
+  if (c.status === "waiting") return; // answering a question
+  const last = c.lastKey;
   c.lastKey = data;
+  if (ctrlC) {
+    c.menu = 0;
+    c.draft = false;
+  } else if (esc) {
+    if (c.menu) c.menu--;
+    else if (last === "\x1b") c.menu = 1; // Esc Esc opens the rewind menu
+    if (last === "\x1b") c.lastKey = "";
+  } else if (enter) {
+    if (last === "\\") return; // backslash + Enter is a new line
+    if (c.menu) c.menu++; // may go one level deeper
+    else if (c.draft && c.line !== "text") c.menu = 1;
+    if (c.draft) c.command = c.line === "command";
+    c.draft = false;
+    c.line = "text";
+  } else if (["\x1b[A", "\x1b[B", "\x1bOA", "\x1bOB", "\x10", "\x0e", "\x12", "\x19"].includes(data)) {
+    c.line = "command"; // recalled from history, or yanked
+    c.draft = true;
+  } else if (["\x7f", "\x15", "\x17", "\x01", "\x0b"].includes(data)) {
+    if (c.draft && c.line === "text") c.line = "unsure"; // erased or moved to the start
+  } else if (data.startsWith("\x1b[200~") || data >= " ") {
+    if (!c.draft) c.line = /^(\x1b\[200~)?\s*\//.test(data) ? "command" : "text";
+    c.draft = true;
+  }
 }
 
 // ---------------------------------------------------------------- up next
@@ -646,7 +729,7 @@ function holdIfPending(c: Chat, reason: string) {
 /** Claude Code reports no "finished" for a turn that was interrupted or failed,
  *  but notes it in the conversation. */
 function noticeStop(c: Chat, s: ChatSummary) {
-  if (!s.stopped || c.exited || hasPerm(c) || (s.updatedMs ?? 0) < c.turnMs) return;
+  if (!s.stopped || c.exited || c.asks || c.menu || hasPerm(c) || (s.updatedMs ?? 0) < c.turnMs) return;
   if (c.status !== "running" && c.status !== "waiting") return;
   if (s.stopped === "interrupted") {
     c.status = "idle";
@@ -683,7 +766,7 @@ async function onFinished(c: Chat) {
     const s = await invoke<ChatSummary>("chat_summary", { project: c.project, sessionId: c.sessionId });
     S.summaries.set(c.sessionId, s);
     // After /clear the conversation continues in a file Deck doesn't follow.
-    reason = (s.updatedMs ?? 0) < turn ? "Deck can't see this chat's latest messages" : holdReason(s, c.gate);
+    reason = (s.updatedMs ?? 0) < turn ? "Deck can't see this chat's latest messages" : holdReason(s, c.gate, S.dismissed);
   } catch {
     reason = "The conversation couldn't be read";
   }
@@ -702,7 +785,7 @@ async function typeInto(c: Chat, text: string): Promise<string | null> {
     await invoke("claude_paste", { chatId: c.id, text });
     await new Promise((r) => setTimeout(r, 150));
     // A menu may have opened in the meantime; Enter would accept it.
-    if (hasPerm(c) || c.status !== before) {
+    if (hasPerm(c) || c.asks || c.menu || c.status !== before) {
       c.draft = true;
       return "The text is in its prompt but was not sent, because the chat changed at that moment";
     }
@@ -976,13 +1059,19 @@ function makeTerminal(chat: Omit<Chat, "term">): ChatTerminal {
   });
 }
 
-const newChat = () => ({
+const newChat = (): Omit<Chat, "id" | "project" | "name" | "sessionId" | "status" | "unread" | "exited" | "term"> => ({
   asleep: false,
   waking: false,
   sending: false,
   outbox: [] as string[],
   turnMs: 0,
   draft: false,
+  asks: 0,
+  answered: 0,
+  requestMs: 0,
+  menu: 0,
+  line: "text",
+  command: false,
   lastKey: "",
   queue: [] as string[],
   gate: true,
@@ -1522,7 +1611,7 @@ async function init() {
     if (!c) return;
     if (e.payload.state === "rest") {
       // Waiting for input without having finished: interrupted, or an error.
-      if (c.status === "done" || c.status === "idle") return;
+      if (c.status === "done" || c.status === "idle" || c.asks || c.menu) return;
       const stopped = c.status === "running";
       c.status = stopped || c.status === "waiting" ? "done" : "idle";
       if (stopped) holdIfPending(c, "Claude stopped before finishing");
@@ -1530,12 +1619,28 @@ async function init() {
       render();
       return;
     }
-    const s = (e.payload.state === "clear" ? null : e.payload.state) as ChatStatus;
+    if (e.payload.state === "asking") {
+      // Deck normally gets the request a moment later. If not, it is in the terminal.
+      c.status = "waiting";
+      const since = Date.now() - 1000;
+      window.setTimeout(() => {
+        if (c.requestMs < since && !c.asks && !c.exited) c.asks = 1;
+      }, 1500);
+      render();
+      return;
+    }
+    // Compacting a long conversation restarts the session in the middle of a turn.
+    if (e.payload.state === "idle" && c.status === "running") return;
+    const prompt = e.payload.state === "prompt";
+    const s = (e.payload.state === "clear" ? null : prompt ? "running" : e.payload.state) as ChatStatus;
+    if (prompt || s === null) {
+      if (s === null || !c.command) c.menu = 0;
+      c.draft = false;
+    }
+    if (s === null) c.asks = 0;
+    if (s === "waiting" && !c.asks && !hasPerm(c)) c.asks = 1;
     if (s === "running") {
-      if (c.status !== "running") {
-        c.turnMs = Date.now();
-        c.draft = false;
-      }
+      if (prompt || c.status !== "running") c.turnMs = Date.now();
       c.blocked = null;
     }
     const pending = c.queue.length + c.outbox.length > 0;
@@ -1552,9 +1657,11 @@ async function init() {
   await listen<PermRequest>("perm-request", (e) => {
     const p = e.payload;
     if (S.perms.some((x) => x.id === p.id)) return;
-    S.perms = [...S.perms, p];
     const c = chatById(p.chatId);
+    if (c && !hasPerm(c)) c.answered = 0;
+    S.perms = [...S.perms, p];
     if (c) {
+      c.requestMs = Date.now();
       c.status = "waiting";
       c.unread = false;
     }
@@ -1562,7 +1669,13 @@ async function init() {
     render();
   });
   await listen<string>("perm-gone", (e) => {
+    const gone = S.perms.find((p) => p.id === e.payload);
+    const c = gone && chatById(gone.chatId);
+    // It ended without an answer from Deck: answered in the terminal, or asked there now.
+    if (c && c.answered) c.answered--;
+    else if (c) c.asks++;
     S.perms = S.perms.filter((p) => p.id !== e.payload);
+    if (c && !hasPerm(c)) c.answered = 0;
     render();
   });
   await listen<{ chatId: string; code: number | null }>("pty-exit", (e) => {
@@ -1570,6 +1683,8 @@ async function init() {
     if (!c || c.exited) return;
     c.exited = true;
     c.draft = false;
+    c.menu = 0;
+    c.asks = 0;
     c.status = null;
     c.unread = false;
     const code = e.payload.code == null ? "" : ` (code ${e.payload.code})`;
@@ -1615,6 +1730,7 @@ async function init() {
   S.hooks = await invoke<HooksStatus>("hooks_status").catch(() => null);
   S.projects = await invoke<RecentProject[]>("projects_list");
   S.perms = await invoke<PermRequest[]>("approvals_pending").catch(() => []);
+  for (const id of await invoke<string[]>("dismissed").catch(() => [])) S.dismissed.add(id);
   await restoreChats();
   render();
   if (S.projects[0]) await switchProject(S.projects[0].path);

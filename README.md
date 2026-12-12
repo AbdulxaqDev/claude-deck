@@ -13,9 +13,9 @@ terminal tabs.
 
 ![Claude Deck demo: approve a request, check the Inbox, see proof, review a diff](docs/demo.gif)
 
-| Inbox: what needs you | Proof check |
+| Inbox: what needs you | What Claude didn't mention, and proof |
 |---|---|
-| ![Inbox with a permission request, a finished chat and a collision warning](docs/inbox.png) | ![Proof check showing an outdated test run](docs/proof.png) |
+| ![Inbox with a permission request, a finished chat and a collision warning](docs/inbox.png) | ![A list of things Claude did not mention, and an outdated test run](docs/proof.png) |
 | **Up next, only if tests pass** | **Review with line comments** |
 | ![Two tasks lined up for a chat, waiting for the proof check](docs/queue.png) | ![Review panel with a highlighted diff and a line comment](docs/review.png) |
 
@@ -42,7 +42,9 @@ Claude Deck is built around that:
    and send it back, like a code review.
 4. **The terminal stays the engine.** Deck runs the official `claude` CLI unchanged. It
    adds oversight on top and never replaces Claude Code.
-5. **Local and private.** No account, no cloud, no telemetry.
+5. **Evidence, not promises.** Deck shows what really happened, from the record, and says
+   "unclear" when it doesn't know.
+6. **Local and private.** No account, no cloud, no telemetry.
 
 ## Features
 
@@ -53,6 +55,10 @@ Claude Deck is built around that:
   they passed, and whether the code **changed afterwards**. It never guesses: if a command
   hides its result (`npm test | tail`), Deck says "unclear". One click asks Claude to
   prove it. ([How it works](#how-the-proof-check-works))
+- **Not mentioned**: the important things Claude did but left out of its report: a deleted
+  or skipped test, a new package, a push, a change outside the project, discarded work, a
+  silenced warning. It stays silent otherwise. **Ask why** or **That's fine**.
+  ([How it works](#how-not-mentioned-works))
 - **Up next**: line up tasks for a chat. Deck sends the next one only when Claude has
   finished **and the proof check passes**. It stops and tells you if tests failed, if
   Claude asked you something, or if you interrupted it.
@@ -310,14 +316,30 @@ nothing leaves your Mac.
 
 Limits:
 
-- It knows about commands and edits made by that chat and its subagents. Edits by you or
-  by other chats aren't counted.
+- It knows about commands and edits made by that chat and its subagents. If another open
+  chat of the project changed code after the tests passed, Deck says so. Your own edits
+  aren't seen.
 - Some test commands and custom scripts aren't recognized, and unusual output gives
   "unclear" rather than a guess.
 - "Passed" means the tests Claude chose to run passed, not that they cover the change.
+  A project whose test script does nothing will always "pass".
 
 If you see a wrong "passed", please [open an issue](https://github.com/AbdulxaqDev/claude-deck/issues)
 with the command (not your conversation). That is the bug we most want to fix.
+
+## How "not mentioned" works
+
+Deck compares the commands and edits in the chat's local record with your request and
+Claude's final report for that turn. It uses a short list of fixed rules, not AI, and
+lists an action only if neither text mentions it. Work done by subagents counts too. If a
+turn is interrupted, its actions wait for the next report.
+
+Limits: it looks for names and common English words, so a report in other words or another
+language can be missed, and an unusual command may not be recognized. An empty list means
+"nothing on our list", not "nothing happened". Smaller things, like a silenced
+warning or a new TODO, appear only in Review. Tests that were deleted or turned off,
+discarded work, force-pushes and changes to Claude Code's own settings also pause
+**Up next**.
 
 ## How history works
 

@@ -1,10 +1,11 @@
 // Review panel: what a chat is doing and what it changed. Diffs are read-only;
 // clicking a line adds a review comment that can be sent back to the chat.
-import { clickable, h, keepFocus, remembered } from "./dom";
+import { clickable, h, keepFocus, quoted, remembered } from "./dom";
 import { invoke } from "@tauri-apps/api/core";
 import { renderMarkdown } from "./liveview";
 import { relTime } from "./sidebar";
 import { proofCard, PROVE_REQUEST, type Proof } from "./trust";
+import { openUnsaid, unsaidCard, whyRequest, type Unsaid } from "./unsaid";
 import { queueCard, type QueueActions, type QueueView } from "./queue";
 import { highlightLine, langFor, parseDiff, type DiffLine } from "./diff";
 
@@ -28,6 +29,7 @@ export interface ChatSummary {
   toolCalls: number;
   files: FileTouch[];
   proof: Proof;
+  unsaid: Unsaid[];
   startedMs: number | null;
   updatedMs: number | null;
 }
@@ -63,6 +65,10 @@ export interface ReviewActions {
   /** Resolves to false if the text was not sent. */
   send(chatKey: string, text: string): Promise<boolean>;
   close(): void;
+  dismissed: Set<string>;
+  dismiss(ids: string[]): void;
+  /** Names of other chats that changed code after this time. */
+  changedSince(chatKey: string, ms: number): string[];
   /** The chat's task queue; null for read-only sessions. */
   queue(chatKey: string): { view: QueueView; actions: QueueActions } | null;
 }
@@ -79,7 +85,7 @@ interface Comment {
 export function composeReview(comments: Comment[]): string {
   const lines = ["Review comments on your changes (from Claude Deck):", ""];
   comments.forEach((c, i) => {
-    const where = c.line ? `${c.file}:${c.line}` : c.file;
+    const where = `${quoted(c.file)}${c.line ? ` line ${c.line}` : ""}`;
     const code = c.code.trim().slice(0, 160);
     lines.push(`${i + 1}. ${where}${code ? ` — \`${code.replace(/`/g, "'")}\`` : ""}`);
     for (const t of c.text.trim().split("\n")) lines.push(`   ${t}`);
@@ -92,7 +98,7 @@ export function composeHandoff(from: string, s: ChatSummary): string {
   const parts = [`Context hand-off from the chat “${from}” (via Claude Deck):`, ""];
   if (s.goal) parts.push(`Its task: ${s.goal}`, "");
   const files = s.files.map((f) => f.rel ?? f.path);
-  if (files.length) parts.push(`Files it changed: ${files.slice(0, 30).join(", ")}`, "");
+  if (files.length) parts.push(`Files it changed: ${files.slice(0, 30).map(quoted).join(", ")}`, "");
   if (s.lastAssistant) parts.push("Its latest report:", s.lastAssistant.slice(0, 4000), "");
   parts.push("Take this into account for your work. Reply briefly that you have it.");
   return parts.join("\n");
@@ -215,7 +221,17 @@ export class ReviewPanel {
       return;
     }
     scroll.appendChild(this.summaryCard(t, s));
-    const proof = proofCard(s.proof, t.canSend ? () => void this.a.send(t.key, PROVE_REQUEST) : null);
+    const unsaid = openUnsaid(s.unsaid, s.updatedMs, this.a.dismissed);
+    const unsaidEl = unsaidCard(
+      unsaid,
+      "rv-card",
+      t.canSend ? (shown) => this.a.send(t.key, whyRequest(shown)) : null,
+      (ids) => this.a.dismiss(ids),
+    );
+    if (unsaidEl) scroll.appendChild(unsaidEl);
+    const tested = s.proof.checks.find((c) => c.kind === "test")?.tsMs;
+    const others = s.proof.verdict === "passed" && tested ? this.a.changedSince(t.key, tested) : [];
+    const proof = proofCard(s.proof, others, t.canSend ? () => void this.a.send(t.key, PROVE_REQUEST) : null);
     if (proof) scroll.appendChild(proof);
     if (queue) scroll.appendChild(queue);
     scroll.appendChild(this.changesList(t));

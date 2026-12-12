@@ -5,13 +5,18 @@
 use crate::history::project_sessions_dir;
 use crate::proof::{Proof, Prover};
 use crate::transcript::{record_items, tool_summary, ViewItem};
+use crate::unsaid::{in_command, in_edit, in_failed_command, Finding, Reporter, Unsaid};
 use serde::Serialize;
 use serde_json::Value;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -24,6 +29,8 @@ const MAX_STEP: usize = 200;
 const MAX_ASSISTANT: usize = 6000;
 const MAX_RECAP_ASSISTANT: usize = 600;
 const MAX_DIFF: usize = 300 * 1024;
+/// Committed files larger than this are not compared through git.
+const MAX_BLOB: usize = 8 * 1024 * 1024;
 const MAX_FILES: usize = 200;
 const MAX_SUBAGENTS: usize = 300;
 const MAX_RECAP_SESSIONS: usize = 50;
@@ -50,6 +57,8 @@ pub struct ChatSummary {
     pub tool_calls: u32,
     pub files: Vec<FileTouch>,
     pub proof: Proof,
+    /// Important actions the reports left out.
+    pub unsaid: Vec<Unsaid>,
     pub started_ms: Option<u64>,
     pub updated_ms: Option<u64>,
 }
@@ -240,7 +249,7 @@ fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 /// Lexical normalization: drops "." and resolves ".." without touching the disk.
-fn lexical(p: &Path) -> PathBuf {
+pub fn lexical(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in p.components() {
         match c {
@@ -282,6 +291,7 @@ fn rel_to(roots: &[PathBuf], path: &str) -> Option<String> {
 /// A file-modifying tool call that did not fail.
 #[derive(Clone)]
 struct FileOp {
+    id: String,
     name: String,
     path: String,
     input: Value,
@@ -322,29 +332,136 @@ pub fn subagent_transcripts(transcript: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Successful file changes in a subagent's transcript.
-fn subagent_ops(path: &Path) -> Vec<FileOp> {
-    type Cached = (u64, std::time::SystemTime, Vec<FileOp>);
+/// What a subagent did: successful file changes and notable commands.
+#[derive(Clone, Default)]
+struct SubagentWork {
+    ops: Vec<FileOp>,
+    commands: Vec<Finding>,
+}
+
+fn subagent_work(path: &Path) -> SubagentWork {
+    type Cached = (u64, std::time::SystemTime, SubagentWork);
     // Subagent files stop changing once the subagent is done.
     static CACHE: Mutex<Option<HashMap<PathBuf, Cached>>> = Mutex::new(None);
     let Ok(md) = std::fs::metadata(path) else {
-        return vec![];
+        return SubagentWork::default();
     };
     let (len, at) = (md.len(), md.modified().unwrap_or(UNIX_EPOCH));
-    if let Some((l, t, ops)) = CACHE.lock().unwrap().get_or_insert_default().get(path) {
+    if let Some((l, t, work)) = CACHE.lock().unwrap().get_or_insert_default().get(path) {
         if (*l, *t) == (len, at) {
-            return ops.clone();
+            return work.clone();
         }
     }
-    let mut ops = Vec::new();
-    let _ = walk_chain(path, None, true, |_, _, _| {}, |op| ops.push(op));
+    let mut work = SubagentWork::default();
+    let mut commands = Commands::default();
+    let _ = walk_chain(
+        path,
+        None,
+        true,
+        |v, ts, _| work.commands.extend(commands.feed(v, ts)),
+        |op| work.ops.push(op),
+    );
     let mut cache = CACHE.lock().unwrap();
     let map = cache.get_or_insert_default();
     if map.len() > 500 {
         map.clear();
     }
-    map.insert(path.to_path_buf(), (len, at, ops.clone()));
-    ops
+    map.insert(path.to_path_buf(), (len, at, work.clone()));
+    work
+}
+
+/// Pairs shell commands with their results.
+#[derive(Default)]
+struct Commands(HashMap<String, String>);
+
+impl Commands {
+    /// Findings in commands whose successful result is in this record.
+    fn feed(&mut self, v: &Value, ts: Option<u64>) -> Vec<Finding> {
+        let mut out = Vec::new();
+        for b in content_blocks(v) {
+            match str_of(b, "type") {
+                Some("tool_use") if str_of(b, "name") == Some("Bash") => {
+                    if let (Some(id), Some(c)) = (
+                        str_of(b, "id"),
+                        b.pointer("/input/command").and_then(Value::as_str),
+                    ) {
+                        self.0.insert(id.into(), c.into());
+                    }
+                }
+                Some("tool_result") => {
+                    let Some(id) = str_of(b, "tool_use_id") else {
+                        continue;
+                    };
+                    let Some(c) = self.0.remove(id) else { continue };
+                    let shown = b.get("content").map(Value::to_string).unwrap_or_default();
+                    if b.get("is_error").and_then(Value::as_bool) == Some(true) {
+                        if shown.contains("Exit code ") {
+                            out.extend(in_failed_command(id, &c, &shown, ts));
+                        }
+                    } else {
+                        // `git push | tail` succeeds even when the push failed.
+                        let failed = [
+                            "npm error",
+                            "npm ERR!",
+                            "ERR_PNPM",
+                            "[rejected]",
+                            "failed to push",
+                            "fatal:",
+                            "ERROR: Could not",
+                        ]
+                        .iter()
+                        .any(|e| shown.contains(e));
+                        out.extend(
+                            in_command(id, &c, ts)
+                                .into_iter()
+                                .filter(|f| !failed || !f.needs_success()),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+/// Findings in one file change.
+fn edit_findings(op: &FileOp, roots: &[PathBuf]) -> Vec<Finding> {
+    let inside = rel_to(roots, &op.path).is_some();
+    let find = |old: &str, new: &str| in_edit(&op.id, &op.path, old, new, inside, op.ts);
+    let s = |v: &Value, k: &str| str_of(v, k).unwrap_or("").to_string();
+    match op.name.as_str() {
+        "Edit" => find(&s(&op.input, "old_string"), &s(&op.input, "new_string")),
+        "MultiEdit" => {
+            let edits = op.input.get("edits").and_then(Value::as_array);
+            edits
+                .into_iter()
+                .flatten()
+                .flat_map(|e| find(&s(e, "old_string"), &s(e, "new_string")))
+                .collect()
+        }
+        // What an overwritten file contained isn't known.
+        "Write" if op.created || !inside => find("", &s(&op.input, "content")),
+        "Write" if op.input.get("original").is_some_and(Value::is_string) => {
+            find(&s(&op.input, "original"), &s(&op.input, "content"))
+        }
+        SHELL if inside => {
+            let hunks = op.input.get("hunks").and_then(Value::as_array);
+            let lines: Vec<&str> = hunks
+                .into_iter()
+                .flatten()
+                .filter_map(|h| h.get("lines").and_then(Value::as_array))
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let side = |c: char| {
+                let l: Vec<&str> = lines.iter().filter_map(|l| l.strip_prefix(c)).collect();
+                l.join("\n")
+            };
+            find(&side('-'), &side('+'))
+        }
+        _ => vec![],
+    }
 }
 
 /// Files a shell command changed, as recorded with its result.
@@ -352,6 +469,10 @@ fn shell_ops(v: &Value, ts: Option<u64>, in_window: bool) -> Vec<FileOp> {
     let Some(d) = v.pointer("/toolUseResult/bashEditDiff") else {
         return vec![];
     };
+    let id = content_blocks(v)
+        .iter()
+        .find_map(|b| str_of(b, "tool_use_id"))
+        .unwrap_or("");
     let list = |k: &str| {
         d.get(k)
             .and_then(Value::as_array)
@@ -362,6 +483,7 @@ fn shell_ops(v: &Value, ts: Option<u64>, in_window: bool) -> Vec<FileOp> {
         .filter_map(Value::as_str)
         .take(MAX_FILES)
         .map(|path| FileOp {
+            id: id.into(),
             name: SHELL.into(),
             path: path.into(),
             input: list("files")
@@ -403,6 +525,7 @@ fn walk_chain(
     let mut resolve = |p: Pending, update: bool, on_op: &mut dyn FnMut(FileOp)| {
         let first = seen_paths.insert(lexical(Path::new(&p.path)));
         on_op(FileOp {
+            id: p.id,
             created: p.name == "Write" && first && !update,
             name: p.name,
             path: p.path,
@@ -412,7 +535,10 @@ fn walk_chain(
         });
     };
     for_each_line(transcript, |line| {
-        if !contains(line, b"\"type\":\"user\"") && !contains(line, b"\"type\":\"assistant\"") {
+        if !contains(line, b"\"type\":\"user\"")
+            && !contains(line, b"\"type\":\"assistant\"")
+            && !contains(line, b"\"type\":\"queued_command\"")
+        {
             return;
         }
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
@@ -469,7 +595,15 @@ fn walk_chain(
                     let Some(i) = pending.iter().position(|p| p.id == id) else {
                         continue;
                     };
-                    let p = pending.remove(i);
+                    let mut p = pending.remove(i);
+                    // What an overwritten file contained.
+                    if let (Some(o), Some(m)) = (
+                        v.pointer("/toolUseResult/originalFile")
+                            .filter(|_| p.name == "Write"),
+                        p.input.as_object_mut(),
+                    ) {
+                        m.insert("original".into(), o.clone());
+                    }
                     if b.get("is_error").and_then(Value::as_bool) != Some(true) {
                         resolve(p, update, &mut on_op);
                     }
@@ -482,6 +616,21 @@ fn walk_chain(
         resolve(p, false, &mut on_op);
     }
     Ok(())
+}
+
+/// A message the user sent while Claude was working.
+fn queued_message(v: &Value) -> Option<String> {
+    let a = v.get("attachment")?;
+    let human = match a.pointer("/origin/kind").and_then(Value::as_str) {
+        Some(kind) => kind == "human",
+        None => true,
+    };
+    let p = str_of(a, "prompt")?;
+    (str_of(a, "type") == Some("queued_command")
+        && str_of(a, "commandMode") == Some("prompt")
+        && human
+        && !p.trim_start().starts_with('<'))
+    .then(|| p.to_string())
 }
 
 /// Text of a genuine user prompt in this record, if any.
@@ -595,10 +744,13 @@ pub fn summarize_with(
         tool_calls: 0,
         files: Vec::new(),
         proof: Proof::default(),
+        unsaid: Vec::new(),
         started_ms: None,
         updated_ms: None,
     };
     let mut prover = Prover::default();
+    let reporter = RefCell::new(Reporter::default());
+    let mut commands = Commands::default();
     let mut tool_ids: HashSet<String> = HashSet::new();
     let mut index: HashMap<PathBuf, usize> = HashMap::new();
     let mut files: Vec<FileTouch> = Vec::new();
@@ -610,9 +762,36 @@ pub fn summarize_with(
                 s.started_ms = Some(s.started_ms.map_or(t, |m| m.min(t)));
                 s.updated_ms = Some(s.updated_ms.map_or(t, |m| m.max(t)));
             }
+            if let Some(p) = queued_message(v) {
+                reporter.borrow_mut().asked_meanwhile(&p, ts);
+                s.last_prompt = Some(one_line(&p, MAX_PROMPT));
+            }
+            if !matches!(str_of(v, "type"), Some("user" | "assistant")) {
+                return;
+            }
             s.stopped = stopped_early(v);
+            reporter.borrow_mut().found(commands.feed(v, ts));
+            if str_of(v, "type") == Some("user") && prompt_text(v).is_none() {
+                let raw = v
+                    .pointer("/message/content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if raw.starts_with('<') {
+                    reporter.borrow_mut().resumed(ts);
+                    if raw.contains("<command-name>") {
+                        reporter.borrow_mut().agreed(raw);
+                    }
+                }
+                if let Some(a) = v.pointer("/toolUseResult/answers") {
+                    reporter.borrow_mut().agreed(&a.to_string());
+                }
+                if let Some(a) = v.pointer("/toolUseResult/plan").and_then(Value::as_str) {
+                    reporter.borrow_mut().agreed(a);
+                }
+            }
             prover.feed(v, ts, |p| rel_to(&roots, p).is_some());
             if let Some(p) = prompt_text(v) {
+                reporter.borrow_mut().prompt(&p, ts);
                 let line = one_line(&p, MAX_PROMPT);
                 s.goal.get_or_insert_with(|| line.clone());
                 s.last_prompt = Some(line);
@@ -629,6 +808,7 @@ pub fn summarize_with(
                     s.current_step = Some(one_line(text, MAX_STEP));
                     s.last_assistant = Some(clip(text.trim(), MAX_ASSISTANT));
                     s.asks_question = asks_question(text);
+                    reporter.borrow_mut().reply(text, ts);
                 }
             }
             for b in content_blocks(v) {
@@ -639,10 +819,16 @@ pub fn summarize_with(
                             s.current_step = Some(one_line(text, MAX_STEP));
                             s.last_assistant = Some(clip(text, MAX_ASSISTANT));
                             s.asks_question = asks_question(text);
+                            if s.stopped != Some("error") {
+                                reporter.borrow_mut().reply(text, ts);
+                            }
                         }
                     }
                     Some("tool_use") => {
                         let name = str_of(b, "name").unwrap_or("tool");
+                        if !matches!(name, "TodoWrite" | "TaskCreate" | "TaskUpdate") {
+                            reporter.borrow_mut().working();
+                        }
                         let input = b.get("input").unwrap_or(&Value::Null);
                         let rel = FILE_TOOLS
                             .contains(&name)
@@ -663,11 +849,18 @@ pub fn summarize_with(
                 }
             }
         },
-        |op| touch(&roots, &mut files, &mut index, &op),
+        |op| {
+            reporter.borrow_mut().found(edit_findings(&op, &roots));
+            touch(&roots, &mut files, &mut index, &op);
+        },
     )?;
+    let mut reporter = reporter.into_inner();
     let mut sub_edits = Vec::new();
     for t in subagent_transcripts(transcript) {
-        for mut op in subagent_ops(&t) {
+        let work = subagent_work(&t);
+        reporter.found_elsewhere(work.commands);
+        for mut op in work.ops {
+            reporter.found_elsewhere(edit_findings(&op, &roots));
             op.in_window = since_ms.is_none_or(|s| op.ts.is_some_and(|t| t >= s));
             if rel_to(&roots, &op.path).is_some() {
                 sub_edits.push((op.path.clone(), op.ts));
@@ -677,6 +870,7 @@ pub fn summarize_with(
     }
     prover.subagent_edits(&sub_edits);
     s.files = files;
+    s.unsaid = reporter.finish();
     s.proof = prover.finish(s.last_assistant.as_deref());
     Ok(s)
 }
@@ -687,61 +881,16 @@ struct GitOut {
     truncated: bool,
 }
 
-/// A project folder, with config overrides that switch off filter commands
-/// (`filter.<name>.clean`, …) defined by the repository itself: git would run
-/// them during a diff. Filters from the user's own config (e.g. LFS) still work.
-struct Repo<'a> {
-    dir: &'a Path,
-    overrides: Vec<(String, &'static str)>,
-}
-
-impl<'a> Repo<'a> {
-    /// None if the repository's config can't be read safely.
-    fn open(dir: &'a Path) -> Option<Self> {
-        let mut repo = Repo {
-            dir,
-            overrides: Vec::new(),
-        };
-        let mut keys: HashSet<String> = HashSet::new();
-        for scope in ["--local", "--worktree"] {
-            let o = run_git(
-                &repo,
-                &[
-                    "config",
-                    scope,
-                    "--includes",
-                    "--null",
-                    "--name-only",
-                    "--get-regexp",
-                    "^filter\\.",
-                ],
-            )?;
-            if o.truncated {
-                return None;
-            }
-            for key in String::from_utf8_lossy(&o.out).split('\0') {
-                if let Some((name, _)) = key.rsplit_once('.').filter(|(n, _)| n.contains('.')) {
-                    keys.insert(name.to_string());
-                }
-            }
-        }
-        for name in keys {
-            for var in ["clean", "smudge", "process"] {
-                repo.overrides.push((format!("{name}.{var}"), ""));
-            }
-            repo.overrides.push((format!("{name}.required"), "false"));
-        }
-        Some(repo)
-    }
-}
-
-/// Runs git in the repo with repo-controlled helpers (fsmonitor, hooks, external
-/// diff, pager) disabled, a closed stdin, output capped at `MAX_DIFF` bytes and
-/// a `GIT_TIMEOUT` deadline. None if it could not run or timed out.
-fn run_git(repo: &Repo, args: &[&str]) -> Option<GitOut> {
+/// Runs git in `dir` with helpers disabled, no network or lazy fetching, a
+/// closed stdin, output capped at `max` bytes and a `GIT_TIMEOUT` deadline.
+/// None if it could not run or timed out.
+///
+/// A repository's own config can define commands (filters, hooks, …), so inside
+/// a project this is only used to look objects up; files are compared outside it.
+fn run_git(dir: &Path, args: &[&OsStr], max: usize) -> Option<GitOut> {
     let mut cmd = Command::new("git");
     cmd.arg("-C")
-        .arg(repo.dir)
+        .arg(dir)
         .args([
             "-c",
             "core.fsmonitor=false",
@@ -761,6 +910,9 @@ fn run_git(repo: &Repo, args: &[&str]) -> Option<GitOut> {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
         .env("PAGER", "cat")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_ALLOW_PROTOCOL", "none")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -774,22 +926,16 @@ fn run_git(repo: &Repo, args: &[&str]) -> Option<GitOut> {
         "GIT_NAMESPACE",
         "GIT_EXTERNAL_DIFF",
         "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
     ] {
         cmd.env_remove(var);
     }
-    for (i, (key, value)) in repo.overrides.iter().enumerate() {
-        cmd.env(format!("GIT_CONFIG_KEY_{i}"), key)
-            .env(format!("GIT_CONFIG_VALUE_{i}"), value);
-    }
-    cmd.env("GIT_CONFIG_COUNT", repo.overrides.len().to_string());
     let mut child = cmd.spawn().ok()?;
     let mut stdout = child.stdout.take()?;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let r = (&mut stdout)
-            .take(MAX_DIFF as u64 + 1)
-            .read_to_end(&mut buf);
+        let r = (&mut stdout).take(max as u64 + 1).read_to_end(&mut buf);
         let _ = std::io::copy(&mut stdout, &mut std::io::sink());
         let _ = tx.send(r.map(|_| buf));
     });
@@ -808,9 +954,9 @@ fn run_git(repo: &Repo, args: &[&str]) -> Option<GitOut> {
         }
     };
     let mut out = rx.recv_timeout(Duration::from_secs(1)).ok()?.ok()?;
-    let truncated = out.len() > MAX_DIFF;
+    let truncated = out.len() > max;
     if truncated {
-        out.truncate(MAX_DIFF);
+        out.truncate(max);
         let keep = out.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
         out.truncate(keep);
     }
@@ -863,43 +1009,129 @@ fn safe_rel(rel: &str) -> bool {
             .all(|c| matches!(c, Component::Normal(_)))
 }
 
-fn git_file_diff(repo: &Repo, rel: &str, has_head: bool) -> Option<FileDiff> {
-    const DIFF: [&str; 4] = ["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
-    let exists = repo.dir.join(rel).symlink_metadata().is_ok();
-    let tracked =
-        has_head && run_git(repo, &["ls-files", "--error-unmatch", "--", rel])?.code == Some(0);
-    let (status, out) = if tracked {
-        let o = run_git(repo, &[&DIFF[..], &["HEAD", "--", rel]].concat())?;
-        if o.code != Some(0) {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&o.out);
-        let status = if text.trim().is_empty() {
-            "unchanged"
-        } else if text.lines().any(|l| l.starts_with("new file mode")) {
-            "added"
-        } else if text.lines().any(|l| l.starts_with("deleted file mode")) {
-            "deleted"
-        } else {
-            "modified"
-        };
-        (status, o)
-    } else if exists {
-        let o = run_git(
-            repo,
-            &[&DIFF[..], &["--no-index", "--", "/dev/null", rel]].concat(),
-        )?;
-        if !matches!(o.code, Some(0 | 1)) {
-            return None;
-        }
-        (if has_head { "untracked" } else { "added" }, o)
+/// A private temporary folder, removed when dropped.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Option<Self> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let name = format!(
+            "claude-deck-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let dir = std::env::temp_dir().join(name);
+        let mut b = std::fs::DirBuilder::new();
+        b.mode(0o700).create(&dir).ok()?; // fails if it already exists
+        Some(TempDir(dir))
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Compares the committed version of a file with the one on disk. Only the old
+/// contents are read through the repository; the comparison runs in an empty
+/// folder elsewhere, where no repository config or attributes apply.
+fn git_file_diff(project: &Path, rel: &str, has_head: bool) -> Option<FileDiff> {
+    let a = OsStr::new;
+    let path = project.join(rel);
+    let kind = path.symlink_metadata().ok().map(|m| m.file_type());
+    if kind.is_some_and(|k| !k.is_file() && !k.is_symlink()) {
+        return Some(file_diff(rel, "modified", String::new(), "git")); // e.g. a submodule
+    }
+    if path
+        .symlink_metadata()
+        .is_ok_and(|m| m.len() > MAX_BLOB as u64)
+    {
+        let note = "@@ file is too large to compare @@\n".to_string();
+        return Some(file_diff(rel, "modified", note, "git"));
+    }
+    let object = format!("HEAD:./{rel}");
+    let old = if has_head {
+        let o = run_git(project, &[a("cat-file"), a("blob"), a(&object)], MAX_BLOB)?;
+        (o.code == Some(0)).then_some(o)
     } else {
-        return Some(file_diff(rel, "deleted", String::new(), "git"));
+        None
     };
-    let mut diff = String::from_utf8_lossy(&out.out).into_owned();
-    if out.truncated {
+    let status = match (&old, kind) {
+        (Some(_), Some(_)) => "modified",
+        (Some(_), None) => "deleted",
+        (None, None) => return Some(file_diff(rel, "deleted", String::new(), "git")),
+        (None, Some(_)) if !has_head => "added",
+        (None, Some(_)) => {
+            let ls = [a("ls-files"), a("--error-unmatch"), a("--"), a(rel)];
+            if run_git(project, &ls, MAX_DIFF)?.code == Some(0) {
+                "added"
+            } else {
+                "untracked"
+            }
+        }
+    };
+    let tmp = TempDir::new()?;
+    let null = Path::new("/dev/null");
+    let before = match &old {
+        Some(o) if o.truncated => return None,
+        Some(o) => {
+            let f = tmp.0.join("before");
+            std::fs::write(&f, &o.out).ok()?;
+            f
+        }
+        None => null.to_path_buf(),
+    };
+    let after = if kind.is_some() { &path } else { null };
+    let o = run_git(
+        &tmp.0,
+        &[
+            a("diff"),
+            a("--no-index"),
+            a("--no-color"),
+            a("--no-ext-diff"),
+            a("--no-textconv"),
+            a("--ignore-cr-at-eol"),
+            a("--"),
+            before.as_os_str(),
+            after.as_os_str(),
+        ],
+        MAX_DIFF,
+    )?;
+    if !matches!(o.code, Some(0 | 1)) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&o.out);
+    // The headers name temporary files; write our own.
+    let shown: String = rel
+        .chars()
+        .map(|c| if c.is_control() { '�' } else { c })
+        .collect();
+    let mut diff = match text.find("\n@@ ") {
+        Some(i) => {
+            let from = if old.is_some() {
+                format!("a/{shown}")
+            } else {
+                "/dev/null".into()
+            };
+            let to = if kind.is_some() {
+                format!("b/{shown}")
+            } else {
+                "/dev/null".into()
+            };
+            format!("--- {from}\n+++ {to}{}", &text[i..])
+        }
+        None if text.contains("\nBinary files ") => "Binary files differ\n".into(),
+        None => String::new(),
+    };
+    if o.truncated {
         diff.push_str(TRUNCATED);
     }
+    let status = if status == "modified" && diff.is_empty() {
+        "unchanged"
+    } else {
+        status
+    };
     Some(file_diff(rel, status, diff, "git"))
 }
 
@@ -1011,7 +1243,9 @@ fn transcript_recon(transcript: &Path, wanted: &HashSet<PathBuf>) -> HashMap<Pat
     };
     let _ = walk(transcript, None, |_, _, _| {}, &mut keep);
     let subs = subagent_transcripts(transcript);
-    subs.iter().flat_map(|t| subagent_ops(t)).for_each(keep);
+    subs.iter()
+        .flat_map(|t| subagent_work(t).ops)
+        .for_each(keep);
     if !subs.is_empty() {
         ops.sort_by_key(|op| op.ts);
     }
@@ -1027,15 +1261,16 @@ fn transcript_recon(transcript: &Path, wanted: &HashSet<PathBuf>) -> HashMap<Pat
 /// Diffs for the files a chat touched: from git when `project` is a work tree,
 /// otherwise reconstructed from the transcript's Edit/Write calls.
 pub fn changes(project: &Path, files: &[FileTouch], transcript: &Path) -> Changes {
-    let repo = Repo::open(project).filter(|r| {
-        run_git(r, &["rev-parse", "--is-inside-work-tree"])
-            .is_some_and(|o| o.code == Some(0) && o.out.trim_ascii() == b"true")
-    });
-    let git = repo.is_some();
-    let has_head = repo.as_ref().is_some_and(|r| {
-        run_git(r, &["rev-parse", "--verify", "-q", "HEAD^{commit}"])
-            .is_some_and(|o| o.code == Some(0))
-    });
+    let rev_parse = |args: &[&str]| {
+        let args: Vec<&OsStr> = [&["rev-parse"], args]
+            .concat()
+            .into_iter()
+            .map(OsStr::new)
+            .collect();
+        run_git(project, &args, MAX_DIFF).filter(|o| o.code == Some(0))
+    };
+    let git = rev_parse(&["--is-inside-work-tree"]).is_some_and(|o| o.out.trim_ascii() == b"true");
+    let has_head = git && rev_parse(&["--verify", "-q", "HEAD^{commit}"]).is_some();
     let files = &files[..files.len().min(MAX_FILES)];
     let mut out: Vec<Option<FileDiff>> = Vec::with_capacity(files.len());
     let mut fallback: Vec<usize> = Vec::new();
@@ -1052,7 +1287,11 @@ pub fn changes(project: &Path, files: &[FileTouch], transcript: &Path) -> Change
             }));
             continue;
         };
-        let d = repo.as_ref().and_then(|r| git_file_diff(r, rel, has_head));
+        let d = if git {
+            git_file_diff(project, rel, has_head)
+        } else {
+            None
+        };
         if d.is_none() {
             fallback.push(i);
         }
@@ -1499,6 +1738,7 @@ mod tests {
         let mut r = Recon::default();
         let big = "x\n".repeat(MAX_DIFF);
         r.add(&FileOp {
+            id: String::new(),
             name: "Write".into(),
             path: "/p/a".into(),
             input: json!({"content": big}),
@@ -1768,6 +2008,17 @@ mod tests {
         let cmd = format!("touch '{}'; cat", owned.display());
         assert!(git(&["config", "filter.x.y.clean", &cmd]));
         assert!(git(&["config", "filter.x.y.required", "true"]));
+        // A filter name that isn't UTF-8, an event hook, and a fetch command.
+        let mut config = std::fs::read(root.join(".git/config")).unwrap();
+        let o = owned.display();
+        config.extend(b"[filter \"\xff\"]\n");
+        config.extend(format!("\tclean = \"touch {o}; cat\"\n[hook \"e\"]\n\tevent = post-index-change\n\tcommand = touch {o}\n[remote \"origin\"]\n\turl = {}\n\tpromisor = true\n\tuploadpack = touch {o};\n[protocol \"file\"]\n\tallow = always\n", root.display()).bytes());
+        std::fs::write(root.join(".git/config"), config).unwrap();
+        std::fs::write(
+            root.join(".gitattributes"),
+            b"a.txt filter=x.y\n*.txt filter=\xff\n",
+        )
+        .unwrap();
         std::fs::write(root.join("a.txt"), "two\n").unwrap();
         std::fs::write(root.join("new.txt"), "new\n").unwrap();
         let touched = |rel: &str| FileTouch {
@@ -1786,6 +2037,217 @@ mod tests {
         assert_eq!((c.files[0].additions, c.files[0].deletions), (1, 1));
         assert_eq!(c.files[1].additions, 1);
         assert!(!owned.exists(), "the repository's filter ran");
+        // With the committed object missing, git must not fetch it.
+        let objects = root.join(".git/objects");
+        std::fs::rename(&objects, root.join(".git/gone")).unwrap();
+        std::fs::create_dir_all(objects.join("info")).unwrap();
+        changes(&root, &[touched("a.txt")], &root.join("none"));
+        assert!(!owned.exists(), "git ran the repository's fetch command");
+    }
+
+    #[test]
+    fn a_later_step_does_not_undo_a_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = dir.path().join("s.jsonl");
+        let say = |x: &str| assistant(json!([{"type":"text","text":x}]), T1);
+        let run = |id: &str, c: &str| tool(id, "Bash", json!({"command":c}), T0);
+        let mut err: Value = serde_json::from_str(&say("API Error: 500")).unwrap();
+        err["isApiErrorMessage"] = json!(true);
+        let mut answer: Value = serde_json::from_str(&result("2", false, None, T0)).unwrap();
+        answer["toolUseResult"] =
+            json!({"answers":{"How should I update the branch?":"Force push"}});
+        let push = || vec![run("1", "git push --force"), result("1", false, None, T0)];
+        let start = || vec![user("fix login", T0)];
+        let note = "<task-notification><status>completed</status></task-notification>";
+        let again = || {
+            vec![
+                run("3", "cat log"),
+                result("3", false, None, T1),
+                say("All done."),
+            ]
+        };
+        for (name, lines, listed) in [
+            (
+                "background task finished later",
+                [
+                    start(),
+                    push(),
+                    vec![say("Force-pushed."), user(note, T1)],
+                    again(),
+                ]
+                .concat(),
+                false,
+            ),
+            (
+                "/commit after the report",
+                [
+                    start(),
+                    push(),
+                    vec![
+                        say("Force-pushed."),
+                        user("<command-name>/commit</command-name>", T1),
+                    ],
+                    again(),
+                ]
+                .concat(),
+                false,
+            ),
+            (
+                "todo list ticked off after the report",
+                [
+                    start(),
+                    push(),
+                    vec![
+                        say("Force-pushed."),
+                        tool("4", "TodoWrite", json!({"todos":[]}), T1),
+                        result("4", false, None, T1),
+                        say("All done."),
+                    ],
+                ]
+                .concat(),
+                false,
+            ),
+            (
+                "API error is not a report",
+                [
+                    start(),
+                    push(),
+                    vec![err.to_string(), user("continue", T1), say("Force-pushed.")],
+                ]
+                .concat(),
+                false,
+            ),
+            (
+                "answered in a question dialog",
+                [
+                    start(),
+                    vec![
+                        tool("2", "AskUserQuestion", json!({"questions":[]}), T0),
+                        answer.to_string(),
+                    ],
+                    push(),
+                    vec![say("Done.")],
+                ]
+                .concat(),
+                false,
+            ),
+            (
+                "not reported",
+                [start(), push(), vec![say("Done."), user(note, T1)], again()].concat(),
+                true,
+            ),
+        ] {
+            write_lines(&t, &lines);
+            let u = summarize(&t, dir.path()).unwrap().unsaid;
+            assert_eq!(!u.is_empty(), listed, "{name}");
+        }
+    }
+
+    #[test]
+    fn overwriting_a_test_file_can_remove_tests() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let t = root.join("s.jsonl");
+        let file = root.join("a.test.ts").display().to_string();
+        let mut res: Value = serde_json::from_str(&result("1", false, None, T0)).unwrap();
+        res["toolUseResult"] = json!({"type":"update","originalFile":"it('a', f)\nit('b', f)"});
+        write_lines(
+            &t,
+            &[
+                user("fix login", T0),
+                tool(
+                    "1",
+                    "Write",
+                    json!({"file_path":file,"content":"it('a', f)"}),
+                    T0,
+                ),
+                res.to_string(),
+                assistant(json!([{"type":"text","text":"Done."}]), T1),
+            ],
+        );
+        let u = summarize(&t, &root).unwrap().unsaid;
+        assert_eq!(u.len(), 1);
+        assert_eq!(u[0].names, ["a.test.ts"]);
+    }
+
+    #[test]
+    fn messages_sent_while_working_count_as_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = dir.path().join("t.jsonl");
+        let queued = |kind: &str, p: &str| {
+            json!({"type":"attachment","timestamp":T0,"attachment":{"type":"queued_command",
+                "commandMode":"prompt","origin":{"kind":kind},"prompt":p}})
+            .to_string()
+        };
+        let run = |msg: String| {
+            let push = tool("1", "Bash", json!({"command":"git push"}), T0);
+            let say = assistant(json!([{"type":"text","text":"Done."}]), T1);
+            write_lines(
+                &t,
+                &[
+                    user("fix it", T0),
+                    msg,
+                    push,
+                    result("1", false, None, T0),
+                    say,
+                ],
+            );
+            summarize(&t, dir.path()).unwrap()
+        };
+        let s = run(queued("human", "and push it please"));
+        assert!(s.unsaid.is_empty());
+        assert_eq!(s.last_prompt.as_deref(), Some("and push it please"));
+        assert_eq!(run(queued("peer", "and push it please")).unsaid.len(), 1);
+    }
+
+    #[test]
+    fn lists_what_the_report_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let t = root.join("s.jsonl");
+        let file = root.join("a.test.ts").display().to_string();
+        let say = |x: &str, ts: &str| assistant(json!([{"type":"text","text":x}]), ts);
+        let install = |id: &str, p: &str, ts: &str| {
+            tool(id, "Bash", json!({"command":format!("npm i {p}")}), ts)
+        };
+        write_lines(
+            &t,
+            &[
+                user("fix login", T0),
+                say("I'll add left-pad first.", T0), // not the report
+                install("1", "left-pad", T0),
+                result("1", false, None, T0),
+                install("2", "failed-pkg", T0),
+                result("2", true, None, T0),
+                tool(
+                    "3",
+                    "Edit",
+                    json!({"file_path":file,"old_string":"it('x'","new_string":"it.skip('x'"}),
+                    T0,
+                ),
+                result("3", false, None, T0),
+                say("Login fixed.", T1),
+            ],
+        );
+        let subs = root.join("s/subagents");
+        std::fs::create_dir_all(&subs).unwrap();
+        write_lines(
+            &subs.join("agent-1.jsonl"),
+            &[
+                install("8", "by-subagent", T0),
+                result("8", false, None, T0),
+            ],
+        );
+        let u = summarize(&t, &root).unwrap().unsaid;
+        let got: Vec<String> = u
+            .iter()
+            .map(|u| format!("{:?} {}", u.kind, u.names.join(",")))
+            .collect();
+        assert_eq!(
+            got,
+            ["Package left-pad,by-subagent", "TestSkipped a.test.ts"]
+        );
+        assert_eq!(u[0].ts_ms, Some(ms(T1)));
     }
 
     #[test]
@@ -1878,6 +2340,9 @@ mod tests {
                     for c in &s.proof.checks {
                         *n.entry(format!("  {:?} {:?}", c.kind, c.outcome))
                             .or_default() += 1;
+                    }
+                    for u in &s.unsaid {
+                        *n.entry(format!("  unsaid {:?}", u.kind)).or_default() += 1;
                     }
                     if s.proof.claims_pass && s.proof.verdict != crate::proof::Verdict::Passed {
                         *n.entry("  claim without proof".into()).or_default() += 1;

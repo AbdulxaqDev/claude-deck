@@ -12,6 +12,7 @@ mod proof;
 mod pty;
 mod state_sock;
 mod transcript;
+mod unsaid;
 mod validate;
 
 use history::{HistoryCache, SessionInfo};
@@ -360,6 +361,16 @@ fn project_remove(st: State<AppState>, path: String) -> Vec<RecentProject> {
 #[tauri::command]
 fn chat_names(st: State<AppState>) -> HashMap<String, String> {
     st.projects.chat_names()
+}
+
+#[tauri::command]
+fn dismissed(st: State<AppState>) -> Vec<String> {
+    st.projects.dismissed()
+}
+
+#[tauri::command]
+fn dismiss(st: State<AppState>, ids: Vec<String>) {
+    st.projects.dismiss(ids);
 }
 
 /// Chats to reopen after a restart (those with a saved conversation or queued tasks).
@@ -884,6 +895,8 @@ fn main() {
             project_remove,
             chat_names,
             open_chats,
+            dismissed,
+            dismiss,
             set_open_chats,
             set_chat_name,
             pty_spawn,
