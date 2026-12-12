@@ -32,6 +32,8 @@ export interface ChatView {
   step?: string | null;
   /** A permission request is waiting in the app. */
   perm?: boolean;
+  /** Another open chat changed the same file. */
+  collision?: string | null;
 }
 
 export type Editing = { kind: "new" } | { kind: "rename"; chatId: string } | null;
@@ -299,6 +301,7 @@ export class Sidebar {
     text.appendChild(h("span", "name", c.name));
     if (c.perm) text.appendChild(h("span", "step perm-note", "Needs permission"));
     else if (c.step) text.appendChild(h("span", "step", c.step));
+    if (c.collision) row.appendChild(h("span", "warn-ico", "⚠")).title = c.collision;
     if (c.tag) {
       row.title = `${c.name}\nRunning in ${c.tag} — read-only live view`;
       row.appendChild(h("span", "tag", c.tag));

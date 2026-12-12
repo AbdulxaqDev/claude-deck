@@ -3,6 +3,7 @@
 //! per-project recap of recent sessions.
 
 use crate::history::project_sessions_dir;
+use crate::proof::{Proof, Prover};
 use crate::transcript::{record_items, tool_summary, ViewItem};
 use serde::Serialize;
 use serde_json::Value;
@@ -29,6 +30,8 @@ const MAX_RECAP_SESSIONS: usize = 50;
 const MAX_RECAP_SCAN: usize = 200;
 const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 const TRUNCATED: &str = "… diff truncated\n";
+/// `FileOp::name` of changes made by shell commands.
+const SHELL: &str = "Shell";
 const FILE_TOOLS: [&str; 4] = ["Edit", "MultiEdit", "Write", "NotebookEdit"];
 
 #[derive(Serialize, Debug, Clone)]
@@ -41,6 +44,7 @@ pub struct ChatSummary {
     pub prompts: u32,
     pub tool_calls: u32,
     pub files: Vec<FileTouch>,
+    pub proof: Proof,
     pub started_ms: Option<u64>,
     pub updated_ms: Option<u64>,
 }
@@ -52,6 +56,8 @@ pub struct FileTouch {
     pub rel: Option<String>,
     pub edits: u32,
     pub created: bool,
+    /// When this chat last changed the file.
+    pub last_ms: Option<u64>,
 }
 
 #[derive(Serialize, Debug, Clone)]
@@ -275,6 +281,7 @@ struct FileOp {
     input: Value,
     in_window: bool,
     created: bool,
+    ts: Option<u64>,
 }
 
 struct Pending {
@@ -283,6 +290,36 @@ struct Pending {
     path: String,
     input: Value,
     in_window: bool,
+    ts: Option<u64>,
+}
+
+/// Files a shell command changed, as recorded with its result.
+fn shell_ops(v: &Value, ts: Option<u64>, in_window: bool) -> Vec<FileOp> {
+    let Some(d) = v.pointer("/toolUseResult/bashEditDiff") else {
+        return vec![];
+    };
+    let list = |k: &str| {
+        d.get(k)
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice)
+    };
+    list("changedFiles")
+        .iter()
+        .filter_map(Value::as_str)
+        .take(MAX_FILES)
+        .map(|path| FileOp {
+            name: SHELL.into(),
+            path: path.into(),
+            input: list("files")
+                .iter()
+                .find(|f| str_of(f, "filePath") == Some(path))
+                .cloned()
+                .unwrap_or(Value::Null),
+            in_window,
+            created: false,
+            ts,
+        })
+        .collect()
 }
 
 /// Walks a transcript's main-chain user/assistant records, calling
@@ -306,6 +343,7 @@ fn walk(
             path: p.path,
             input: p.input,
             in_window: p.in_window,
+            ts: p.ts,
         });
     };
     for_each_line(transcript, |line| {
@@ -346,10 +384,14 @@ fn walk(
                         path,
                         input,
                         in_window,
+                        ts,
                     });
                 }
             }
             Some("user") => {
+                shell_ops(&v, ts, in_window)
+                    .into_iter()
+                    .for_each(&mut on_op);
                 let update =
                     v.pointer("/toolUseResult/type").and_then(Value::as_str) == Some("update");
                 for b in content_blocks(&v) {
@@ -413,9 +455,11 @@ pub fn summarize_with(
         prompts: 0,
         tool_calls: 0,
         files: Vec::new(),
+        proof: Proof::default(),
         started_ms: None,
         updated_ms: None,
     };
+    let mut prover = Prover::default();
     let mut tool_ids: HashSet<String> = HashSet::new();
     let mut index: HashMap<PathBuf, usize> = HashMap::new();
     let mut files: Vec<FileTouch> = Vec::new();
@@ -427,6 +471,7 @@ pub fn summarize_with(
                 s.started_ms = Some(s.started_ms.map_or(t, |m| m.min(t)));
                 s.updated_ms = Some(s.updated_ms.map_or(t, |m| m.max(t)));
             }
+            prover.feed(v, ts, |p| rel_to(&roots, p).is_some());
             if let Some(p) = prompt_text(v) {
                 let line = one_line(&p, MAX_PROMPT);
                 s.goal.get_or_insert_with(|| line.clone());
@@ -477,24 +522,29 @@ pub fn summarize_with(
             }
         },
         |op| {
-            if !op.in_window {
+            let rel = rel_to(&roots, &op.path);
+            // Scratch files written by shell commands elsewhere aren't the chat's work.
+            if !op.in_window || (op.name == SHELL && rel.is_none()) {
                 return;
             }
             let key = lexical(Path::new(&op.path));
             let i = *index.entry(key).or_insert_with(|| {
                 files.push(FileTouch {
-                    rel: rel_to(&roots, &op.path),
+                    rel,
                     path: op.path.clone(),
                     edits: 0,
                     created: false,
+                    last_ms: None,
                 });
                 files.len() - 1
             });
             files[i].edits += 1;
             files[i].created |= op.created;
+            files[i].last_ms = files[i].last_ms.max(op.ts);
         },
     )?;
     s.files = files;
+    s.proof = prover.finish(s.last_assistant.as_deref());
     Ok(s)
 }
 
@@ -716,6 +766,24 @@ impl Recon {
             "Write" => {
                 self.created |= op.created && self.hunks == 0;
                 self.hunk("write", "", &s(&op.input, "content"));
+            }
+            SHELL => {
+                let hunks = op.input.get("hunks").and_then(Value::as_array);
+                for h in hunks.map_or(&[][..], Vec::as_slice) {
+                    let n = |k: &str| h.get(k).and_then(Value::as_u64).unwrap_or(0);
+                    self.hunks += 1;
+                    self.push(&format!(
+                        "@@ -{},{} +{},{} @@\n",
+                        n("oldStart"),
+                        n("oldLines"),
+                        n("newStart"),
+                        n("newLines")
+                    ));
+                    let lines = h.get("lines").and_then(Value::as_array);
+                    for l in lines.into_iter().flatten().filter_map(Value::as_str) {
+                        self.push(&format!("{l}\n"));
+                    }
+                }
             }
             _ => self.hunk("notebook edit", "", &s(&op.input, "new_source")),
         }
@@ -1138,6 +1206,7 @@ mod tests {
             rel: Some(rel.to_string()),
             edits,
             created,
+            last_ms: None,
         }
     }
 
@@ -1241,6 +1310,7 @@ mod tests {
             input: json!({"content": big}),
             in_window: true,
             created: true,
+            ts: None,
         });
         let d = r.render(Path::new("/p"), "a");
         assert!(d.diff.len() <= MAX_DIFF + 100);
@@ -1438,5 +1508,72 @@ mod tests {
             MAX_RECAP_ASSISTANT + 1
         );
         assert!(recap(root.path(), &projects, u64::MAX, |_| None).is_empty());
+    }
+
+    #[test]
+    fn shell_edits_count_as_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("a.ts").display().to_string();
+        std::fs::write(&file, "new\n").unwrap();
+        let t = root.join("t.jsonl");
+        let mut res: Value = serde_json::from_str(&result("1", false, None, T1)).unwrap();
+        res["toolUseResult"] = json!({"stdout":"","bashEditDiff":{
+            "changedFiles":[file, "/elsewhere/x"],
+            "files":[{"filePath":file,"hunks":[
+                {"oldStart":1,"oldLines":1,"newStart":1,"newLines":1,"lines":["-old","+new"]}]}]}});
+        write_lines(
+            &t,
+            &[
+                tool("1", "Bash", json!({"command":"sed -i s/old/new/ a.ts"}), T0),
+                res.to_string(),
+            ],
+        );
+        let s = summarize(&t, &root).unwrap();
+        assert_eq!(s.files.len(), 1);
+        assert_eq!(s.files[0].rel.as_deref(), Some("a.ts"));
+        assert_eq!(s.files[0].last_ms, Some(ms(T1)));
+        assert_eq!(s.proof.verdict, crate::proof::Verdict::Unchecked);
+        let c = changes(&root, &s.files, &t);
+        assert_eq!((c.files[0].additions, c.files[0].deletions), (1, 1));
+        assert_eq!(c.files[0].status, "modified");
+    }
+
+    /// Verdict counts over local transcripts (no content printed):
+    /// `cargo test proof_over_local -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn proof_over_local_transcripts() {
+        let root = PathBuf::from(std::env::var("HOME").unwrap()).join(".claude/projects");
+        let mut n: HashMap<String, u32> = HashMap::new();
+        let start = Instant::now();
+        for d in std::fs::read_dir(root).unwrap().flatten() {
+            for f in std::fs::read_dir(d.path()).into_iter().flatten().flatten() {
+                if f.path().extension().is_none_or(|e| e != "jsonl") {
+                    continue;
+                }
+                // Use the chat's own folder as the project.
+                let mut cwd = None;
+                let _ = for_each_line(&f.path(), |l| {
+                    if cwd.is_none() && contains(l, b"\"cwd\"") {
+                        cwd = serde_json::from_slice::<Value>(l)
+                            .ok()
+                            .and_then(|v| str_of(&v, "cwd").map(PathBuf::from));
+                    }
+                });
+                let Some(cwd) = cwd else { continue };
+                if let Ok(s) = summarize(&f.path(), &cwd) {
+                    *n.entry(format!("{:?}", s.proof.verdict)).or_default() += 1;
+                    for c in &s.proof.checks {
+                        *n.entry(format!("  {:?} {:?}", c.kind, c.outcome))
+                            .or_default() += 1;
+                    }
+                    if s.proof.claims_pass && s.proof.verdict != crate::proof::Verdict::Passed {
+                        *n.entry("  claim without proof".into()).or_default() += 1;
+                    }
+                }
+            }
+        }
+        println!("{n:#?} in {:?}", start.elapsed());
     }
 }

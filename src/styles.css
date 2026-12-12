@@ -310,3 +310,23 @@ button.icon:hover { background: var(--bg-hover); color: var(--fg); }
 #toast.show { opacity: 1; transform: translate(-50%, 0); }
 .desk-head .tag { flex: none; font-size: 10px; line-height: 14px; padding: 0 5px; border-radius: 3px; background: #2f3340; color: #9fb4d8; border: 1px solid #3a4152; }
 .perm-actions .btn, .desk-actions .btn, .rv-foot .btn, .rv-handoff .btn, .rv-comment-edit .btn { padding: 4px 11px; font-size: 12px; }
+
+/* ---------- proof check, collisions ---------- */
+.proof-chip { display: inline-block; font-size: 11px; line-height: 16px; padding: 0 7px; border-radius: 8px; font-weight: 600; white-space: nowrap; }
+.proof-chip.good { background: rgba(95,207,128,.15); color: var(--green); }
+.proof-chip.warn { background: rgba(230,180,80,.15); color: #e6b450; }
+.proof-chip.bad { background: rgba(239,91,91,.16); color: #ff8b8b; }
+.proof-top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+.proof-top .rv-label { margin: 0; }
+.proof-claim { color: #e6b450; font-weight: 600; margin-bottom: 4px; }
+.proof-row { display: flex; align-items: center; gap: 8px; margin-top: 7px; font-size: 12px; }
+.proof-row .mark { width: 12px; text-align: center; font-weight: 700; }
+.proof-row .kind { width: 38px; flex: none; color: var(--fg-dim); }
+.proof-row code { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 11.5px ui-monospace, Menlo, monospace; }
+.proof-row .what { color: var(--fg-faint); font-size: 11px; }
+.proof-row.passed .mark { color: var(--green); }
+.proof-row.failed .mark, .proof-row.failed .what { color: var(--red); }
+.proof-row.unclear .mark, .proof-row.stale .mark { color: #e6b450; }
+.proof .btn { margin-top: 10px; padding: 4px 11px; font-size: 12px; }
+.warn-ico { color: #e6b450; flex: none; }
+.desk-card.collision { border-color: #54451f; background: #24211a; }

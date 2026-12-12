@@ -1,7 +1,7 @@
 {
   "name": "claude-deck",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Multi-chat sidebar desktop app for Claude Code on macOS (Rust + Tauri + xterm.js)",
   "license": "MIT",
   "type": "module",
@@ -9,7 +9,9 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "check": "scripts/check.sh",
+    "app": "scripts/dev-app.sh"
   },
   "dependencies": {
     "@tauri-apps/api": "2.12.5",

@@ -1,6 +1,7 @@
 // The Inbox (what needs you, across every project) and the Today recap.
 // All user/Claude text goes through textContent or the escaping Markdown renderer.
 import { renderMarkdown } from "./liveview";
+import { proofChip, unproven, type Collision, type Proof } from "./trust";
 import { relTime, statusIcon, type ChatStatus } from "./sidebar";
 
 export interface PermRequest {
@@ -28,6 +29,7 @@ export interface DeskChat {
   step: string | null;
   lastAssistant: string | null;
   files: number;
+  proof: Proof | null;
   updatedMs: number | null;
 }
 
@@ -35,8 +37,12 @@ export interface DeskActions {
   decide(id: string, choice: Choice, message?: string): void;
   open(chatId: string): void;
   review(chatId: string): void;
-  reply(chatId: string, text: string): void;
+  /** Resolves to false if the text was not sent. */
+  reply(chatId: string, text: string): Promise<boolean>;
   markRead(chatId: string): void;
+  prove(chatId: string): void;
+  warnBoth(c: Collision): void;
+  dismissCollision(c: Collision): void;
 }
 
 export interface RecapSession {
@@ -125,7 +131,7 @@ export class Desk {
     private a: DeskActions,
   ) {}
 
-  renderInbox(chats: DeskChat[], perms: PermRequest[]) {
+  renderInbox(chats: DeskChat[], perms: PermRequest[], collisions: Collision[]) {
     const focusKey = (document.activeElement as HTMLElement | null)?.dataset?.draft;
     const r = this.root;
     const scroll = r.querySelector(".desk-scroll")?.scrollTop ?? 0;
@@ -140,6 +146,10 @@ export class Desk {
     const working = chats.filter((c) => !needs.includes(c) && !c.exited && c.status === "running");
     const rest = chats.filter((c) => !needs.includes(c) && !working.includes(c));
 
+    if (collisions.length) {
+      inner.appendChild(h("div", "desk-sec", `COLLISIONS · ${collisions.length}`));
+      for (const c of collisions) inner.appendChild(this.collisionCard(c));
+    }
     inner.appendChild(h("div", "desk-sec", `NEEDS YOU · ${needs.length}`));
     if (!needs.length) inner.appendChild(h("p", "desk-clear", "All clear — nothing is waiting on you."));
     for (const c of needs) inner.appendChild(this.needCard(c, byChat.get(c.id) ?? []));
@@ -185,10 +195,14 @@ export class Desk {
       if (c.lastAssistant) card.appendChild(this.report(c.lastAssistant));
     } else if (!perms.length) {
       card.appendChild(h("div", "desk-why done", c.files ? `Finished · ${c.files} file${c.files === 1 ? "" : "s"} changed` : "Finished"));
+      const why = card.lastElementChild!;
+      const chip = c.proof && proofChip(c.proof);
+      if (chip) why.append(" ", chip);
+      if (c.proof && unproven(c.proof)) card.appendChild(h("div", "desk-why proof-claim", "Claude says the tests pass, but the record doesn't prove it."));
       if (c.lastAssistant) card.appendChild(this.report(c.lastAssistant));
     }
     const actions = card.appendChild(h("div", "desk-actions"));
-    if (!c.tag && !perms.length) {
+    if (!c.tag && !perms.length && c.status !== "waiting") {
       const ta = actions.appendChild(h("textarea", "desk-reply"));
       ta.rows = 1;
       ta.placeholder = "Reply to Claude…  (Enter to send)";
@@ -202,7 +216,9 @@ export class Desk {
           const text = ta.value.trim();
           if (!text) return;
           this.drafts.delete(c.id);
-          this.a.reply(c.id, text);
+          void this.a.reply(c.id, text).then((sent) => {
+            if (!sent) this.drafts.set(c.id, text);
+          });
         }
       };
     }
@@ -213,10 +229,41 @@ export class Desk {
       const rv = btns.appendChild(h("button", "btn", "Review changes"));
       rv.onclick = () => this.a.review(c.id);
     }
+    const v = c.proof?.verdict;
+    if (!c.tag && !perms.length && c.status === "done" && v && v !== "idle" && v !== "passed") {
+      const pv = btns.appendChild(h("button", "btn", "Ask for proof"));
+      pv.title = "Ask Claude to run the tests and report the real results";
+      pv.onclick = () => this.a.prove(c.id);
+    }
     if (c.unread && !perms.length && c.status === "done") {
       const mr = btns.appendChild(h("button", "link", "Mark as read"));
       mr.onclick = () => this.a.markRead(c.id);
     }
+    return card;
+  }
+
+  private collisionCard(c: Collision): HTMLElement {
+    const card = h("div", "desk-card collision");
+    const top = card.appendChild(h("div", "desk-head"));
+    top.appendChild(h("span", "warn-ico", "⚠"));
+    for (const [i, t] of [c.a, c.b].entries()) {
+      if (i) top.appendChild(h("span", "desk-proj", "and"));
+      const b = top.appendChild(h("button", "desk-name", t.name));
+      b.onclick = () => this.a.open(t.id);
+    }
+    top.appendChild(h("span", "desk-proj", c.a.projectName));
+    card.appendChild(h("div", "desk-why", `Both changed ${c.files.length === 1 ? "this file" : `these ${c.files.length} files`} in the last hour. One may overwrite the other.`));
+    const fl = card.appendChild(h("div", "desk-files"));
+    for (const f of c.files.slice(0, 12)) fl.appendChild(h("code", undefined, f));
+    const row = card.appendChild(h("div", "desk-actions")).appendChild(h("div", "row"));
+    if (c.a.canSend || c.b.canSend) {
+      const both = c.a.canSend && c.b.canSend;
+      const tell = row.appendChild(h("button", "btn primary", both ? "Tell both chats" : `Tell “${c.a.canSend ? c.a.name : c.b.name}”`));
+      tell.title = "Ask them to re-read the shared files and keep each other's changes";
+      tell.onclick = () => this.a.warnBoth(c);
+    }
+    const no = row.appendChild(h("button", "link", "Dismiss"));
+    no.onclick = () => this.a.dismissCollision(c);
     return card;
   }
 

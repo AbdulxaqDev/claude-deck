@@ -4,6 +4,23 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-12
+
+### Added
+- **Proof check**: shows which tests, builds, type checks and linters a chat really ran,
+  whether they passed, and whether code changed afterwards. Warns when Claude says tests
+  pass but the record doesn't prove it, with "Ask Claude to prove it".
+- **Collision warning** when two open chats changed the same file in the last hour, with
+  "Tell both chats".
+- Screenshots and a demo in the README (invented data).
+
+### Fixed
+- Files changed by shell commands (`sed`, scripts, formatters) now appear in Review, Today
+  and the file counts. Before, only Claude's edit tools were counted.
+- Replies, review comments and hand-offs are no longer sent to a chat that is showing a
+  permission prompt or question in its terminal, where Enter could have picked an option.
+  The text you wrote is kept.
+
 ## [0.2.0] - 2026-12-12
 
 Claude Deck becomes a desk for directing many Claude chats: see what needs you,

@@ -10,9 +10,15 @@ right side is a real **terminal** running the official `claude` CLI. It's built 
 from Anthropic. It doesn't use tmux or iTerm scripting, and you don't need to switch
 terminal tabs.
 
-![Claude Deck layout](docs/screenshot.svg)
+![Claude Deck demo: approve a request, check the Inbox, see proof, review a diff](docs/demo.gif)
 
-> The image above is a layout mockup. A real screenshot (`docs/screenshot.png`) is still TODO.
+| Inbox: what needs you | Proof check |
+|---|---|
+| ![Inbox with a collision warning, a permission request and a finished chat](docs/inbox.png) | ![Proof check showing an outdated test run](docs/proof.png) |
+| **Review with line comments** | **Today** |
+| ![Review panel with a highlighted diff and a line comment](docs/review.png) | ![Today recap per project](docs/today.png) |
+
+<sub>Real interface, invented demo data.</sub>
 
 > **Early preview:** core features work and are tested, but real-world testing is
 > just starting. If no release `.dmg` is published yet, [build from source](#build-from-source).
@@ -41,6 +47,14 @@ Claude Deck is built around that:
 
 ### Directing your Claudes
 
+- **Proof check**: Claude says "done, all tests pass". Did they? Deck reads the chat's own
+  record and tells you which tests, builds, type checks and linters really ran, whether
+  they passed, and whether the code **changed afterwards**. It never guesses: if a command
+  hides its result (`npm test | tail`), Deck says "unclear". One click asks Claude to
+  prove it. ([How it works](#how-the-proof-check-works))
+- **Collision warning**: two chats changed the same file in the last hour? Deck shows
+  which chats and files, and **Tell both chats** asks them to re-read the files and keep
+  each other's changes.
 - **Inbox (⌘I)**: one list of everything that needs you, across all projects. That covers
   permission requests, chats waiting for an answer, and finished chats with their final
   report. Reply to a finished chat without opening it, or jump straight into it.
@@ -266,6 +280,24 @@ For `notification`, the helper reads the hook JSON from stdin: `permission_promp
 from `hook_event_name`.
 
 Chats started before you enable the hooks show icons once they're restarted.
+
+## How the proof check works
+
+Deck reads the conversation record that Claude Code saves locally. Nothing is re-run and
+nothing leaves your Mac.
+
+| Result | Meaning |
+|---|---|
+| **Tests passed** | A test run succeeded after this chat's last code change |
+| **Tests / Build / Types / Lint failed** | The latest check failed |
+| **Changed since last check** | Code was edited after the last check, so it no longer counts |
+| **No tests run** | A build, type check or linter passed, but no tests ran |
+| **Result unclear** | A check ran, but its result isn't in the record (piped output, background run) |
+| **Not tested** | The chat changed code and ran no checks |
+
+Limits: it only knows about commands and edits made by that chat. Edits by you, by other
+chats or by subagents aren't counted, custom test scripts may not be recognized, and
+"passed" means the tests Claude chose to run passed, not that they cover the change.
 
 ## How history works
 

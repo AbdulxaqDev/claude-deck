@@ -9,6 +9,7 @@ import { Updater } from "./updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { getCurrentWindow, UserAttentionType } from "@tauri-apps/api/window";
 import { Desk, permCard, type Choice, type DeskChat, type PermRequest, type RecapProject, type RecapSession } from "./desk";
+import { collisionMessage, findCollisions, proofLabel, PROVE_REQUEST, type Collision } from "./trust";
 import { ReviewPanel, type ChatSummary, type ReviewTarget } from "./review";
 import {
   Sidebar,
@@ -87,6 +88,9 @@ const S = {
   /** Transcript summaries by session id. */
   summaries: new Map<string, ChatSummary>(),
   reviewOpen: false,
+  collisions: [] as Collision[],
+  /** Collisions the user dismissed or already passed on, by key. */
+  collisionsDone: new Set<string>(),
   recap: null as RecapProject[] | null,
   recapErr: "",
 };
@@ -152,7 +156,13 @@ const desk = new Desk($("desk-view"), {
     openFromDesk(id);
     setReview(true);
   },
-  reply: (id, text) => void sendToChat(id, text),
+  reply: (id, text) => sendToChat(id, text),
+  prove: (id) => void sendToChat(id, PROVE_REQUEST),
+  warnBoth: (c) => void warnBoth(c),
+  dismissCollision: (c) => {
+    S.collisionsDone.add(c.key);
+    render();
+  },
   markRead: (id) => {
     const c = chatById(id);
     if (c) c.unread = false;
@@ -160,7 +170,7 @@ const desk = new Desk($("desk-view"), {
   },
 });
 const review = new ReviewPanel($("review"), {
-  send: (key, text) => void sendToChat(key, text),
+  send: (key, text) => sendToChat(key, text),
   close: () => setReview(false),
 });
 
@@ -190,8 +200,36 @@ function stepLine(sessionId: string, status: ChatStatus): string | null {
   const s = S.summaries.get(sessionId);
   if (!s) return null;
   if (status === "running") return s.currentStep;
-  if (status === "done" && s.files.length) return `Done · ${s.files.length} file${s.files.length === 1 ? "" : "s"} changed`;
+  if (status === "done" && s.files.length) {
+    const proof = proofLabel(s.proof)?.text.toLowerCase();
+    return `Done · ${s.files.length} file${s.files.length === 1 ? "" : "s"}${proof ? ` · ${proof}` : " changed"}`;
+  }
   return null;
+}
+
+/** Open chats (and external sessions) that changed the same files recently. */
+function currentCollisions(): Collision[] {
+  const name = (path: string) => S.projects.find((p) => p.path === path)?.name ?? path.split("/").pop() ?? path;
+  const files = (sessionId: string) => S.summaries.get(sessionId)?.files ?? [];
+  const all = findCollisions([
+    ...S.chats.filter((c) => !c.exited).map((c) => ({ id: c.id, name: c.name, projectName: name(c.project), canSend: true, files: files(c.sessionId) })),
+    ...S.external
+      .filter((e) => !e.ended)
+      .map((e) => ({ id: EXT + e.sessionId, name: e.title, projectName: S.current?.name ?? "", canSend: false, files: files(e.sessionId) })),
+  ]);
+  return all.filter((c) => !S.collisionsDone.has(c.key));
+}
+
+function collisionNote(id: string): string | null {
+  const c = S.collisions.find((x) => x.a.id === id || x.b.id === id);
+  return c ? `“${(c.a.id === id ? c.b : c.a).name}” also changed ${c.files.join(", ")}` : null;
+}
+
+async function warnBoth(c: Collision) {
+  const a = !c.a.canSend || (await sendToChat(c.a.id, collisionMessage(c.b.name, c.files)));
+  const b = !c.b.canSend || (await sendToChat(c.b.id, collisionMessage(c.a.name, c.files)));
+  if (a && b) S.collisionsDone.add(c.key);
+  render();
 }
 
 function focusActive() {
@@ -205,6 +243,7 @@ function focusActive() {
 }
 
 function render() {
+  S.collisions = currentCollisions();
   const active = activeChat();
   const ext = activeExternal();
   const extIds = new Set(S.external.map((e) => e.sessionId));
@@ -222,6 +261,7 @@ function render() {
       active: c === active,
       step: c.exited ? null : stepLine(c.sessionId, c.status),
       perm: hasPerm(c),
+      collision: collisionNote(c.id),
     })).concat(
       S.external.map((e) => ({
         id: EXT + e.sessionId,
@@ -232,6 +272,7 @@ function render() {
         active: e === ext,
         tag: e.terminal,
         step: e.ended ? null : stepLine(e.sessionId, e.status),
+        collision: collisionNote(EXT + e.sessionId),
       })),
     ),
     history: S.history.filter((h) => !extIds.has(h.sessionId)),
@@ -243,7 +284,7 @@ function render() {
     showHooksPrompt: (!S.hooksPromptDismissed || (!!S.hooks?.partial && !S.hooksUpdateLater)) && !!S.info?.statusSocket,
     update: updater.state,
     view: S.view,
-    inboxCount: S.chats.filter(needsAttention).length,
+    inboxCount: S.chats.filter(needsAttention).length + S.collisions.length,
   });
   const titles = { inbox: "Inbox", today: "Today" } as const;
   $("title-chat").textContent =
@@ -281,7 +322,7 @@ function renderDesk() {
   if (S.view === "chat") return;
   // Don't rebuild under the user's fingers (a deny reason being typed).
   if (document.activeElement?.classList.contains("perm-reason") && el.contains(document.activeElement)) return;
-  if (S.view === "inbox") desk.renderInbox(deskChats(), S.perms);
+  if (S.view === "inbox") desk.renderInbox(deskChats(), S.perms, S.collisions);
   else desk.renderToday(S.recap, S.recapErr, (p, s) => void openRecapSession(p, s));
 }
 
@@ -299,6 +340,7 @@ function deskChats(): DeskChat[] {
       step: c.exited ? null : (s?.currentStep ?? null),
       lastAssistant: s?.lastAssistant ?? null,
       files: s?.files.length ?? 0,
+      proof: s?.proof ?? null,
       updatedMs: s?.updatedMs ?? null,
     };
   });
@@ -317,6 +359,7 @@ function deskChats(): DeskChat[] {
         step: s?.currentStep ?? null,
         lastAssistant: s?.lastAssistant ?? null,
         files: s?.files.length ?? 0,
+        proof: s?.proof ?? null,
         updatedMs: s?.updatedMs ?? e.mtimeMs,
       });
     }
@@ -460,12 +503,18 @@ function toast(text: string) {
   toastTimer = window.setTimeout(() => t!.classList.remove("show"), 2200);
 }
 
-/** Type a message into a chat's Claude prompt (bracketed paste) and submit it. */
-async function sendToChat(chatId: string, text: string) {
+/** Type a message into a chat's Claude prompt (bracketed paste) and submit it.
+ *  False if it couldn't be sent, so callers keep the draft. */
+async function sendToChat(chatId: string, text: string): Promise<boolean> {
   const c = chatById(chatId);
   if (!c || c.exited) {
     await message("That chat isn't running. Open it and press Enter to restart it first.", { title: "Cannot send", kind: "warning" });
-    return;
+    return false;
+  }
+  // Enter would pick an option in a prompt or menu that is open in the terminal.
+  if (hasPerm(c) || c.status === "waiting") {
+    await message(`“${c.name}” is waiting for an answer to its own question. Answer that first, then send this.`, { title: "Not sent", kind: "warning" });
+    return false;
   }
   // Only printable text, tabs and newlines; no escape sequences can be smuggled in.
   const clean = text.replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
@@ -475,11 +524,12 @@ async function sendToChat(chatId: string, text: string) {
     await invoke("pty_write", { chatId, data: "\r" });
   } catch (e) {
     await message(String(e), { title: "Cannot send", kind: "error" });
-    return;
+    return false;
   }
   c.unread = false;
   toast(`Sent to “${c.name}”`);
   render();
+  return true;
 }
 
 let lastBadge = -1;

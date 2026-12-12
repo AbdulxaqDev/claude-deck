@@ -8,6 +8,7 @@ mod history;
 mod hooks;
 mod insight;
 mod projects;
+mod proof;
 mod pty;
 mod state_sock;
 mod transcript;

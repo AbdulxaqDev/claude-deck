@@ -15,3 +15,11 @@ Thanks for helping! Claude Deck is a small project; keep changes focused.
 
 Bug reports: include your macOS version, shell, Claude Code version (`claude --version`)
 and steps to reproduce.
+
+## Fast local loop
+
+- `npm run check` runs everything CI checks (types, build, formatting, clippy, tests).
+- `npm run app` builds and opens **Claude Deck Dev** for your Mac. It runs next to the
+  installed app with its own project list. Running it again closes the previous dev app.
+
+Push when `npm run check` passes. Release builds come only from GitHub Actions, on a tag.

@@ -3,6 +3,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { renderMarkdown } from "./liveview";
 import { relTime } from "./sidebar";
+import { proofCard, PROVE_REQUEST, type Proof } from "./trust";
 import { highlightLine, langFor, parseDiff, type DiffLine } from "./diff";
 
 export interface FileTouch {
@@ -10,6 +11,7 @@ export interface FileTouch {
   rel: string | null;
   edits: number;
   created: boolean;
+  lastMs?: number | null;
 }
 
 export interface ChatSummary {
@@ -20,6 +22,7 @@ export interface ChatSummary {
   prompts: number;
   toolCalls: number;
   files: FileTouch[];
+  proof: Proof;
   startedMs: number | null;
   updatedMs: number | null;
 }
@@ -52,7 +55,8 @@ export interface ReviewTarget {
 }
 
 export interface ReviewActions {
-  send(chatKey: string, text: string): void;
+  /** Resolves to false if the text was not sent. */
+  send(chatKey: string, text: string): Promise<boolean>;
   close(): void;
 }
 
@@ -185,6 +189,8 @@ export class ReviewPanel {
       return;
     }
     scroll.appendChild(this.summaryCard(t, s));
+    const proof = proofCard(s.proof, t.canSend ? () => void this.a.send(t.key, PROVE_REQUEST) : null);
+    if (proof) scroll.appendChild(proof);
     scroll.appendChild(this.changesList(t));
     requestAnimationFrame(() => (scroll.scrollTop = scrollTop));
 
@@ -198,9 +204,9 @@ export class ReviewPanel {
         this.render();
       };
       const send = foot.appendChild(h("button", "btn primary", "Send to chat"));
-      send.onclick = () => {
-        this.a.send(t.key, composeReview(list));
-        this.comments.delete(t.key);
+      send.onclick = async () => {
+        send.disabled = true;
+        if (await this.a.send(t.key, composeReview(list))) this.comments.delete(t.key);
         this.render();
       };
     }
@@ -240,7 +246,7 @@ export class ReviewPanel {
       go.title = "Paste this chat's task, changed files and latest report into another chat";
       go.onclick = () => {
         if (!sel.value) return;
-        this.a.send(sel.value, composeHandoff(t.name, s));
+        void this.a.send(sel.value, composeHandoff(t.name, s));
         sel.value = "";
       };
     }
