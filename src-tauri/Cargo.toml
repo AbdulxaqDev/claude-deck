@@ -20,7 +20,7 @@ tauri-plugin-process = "2.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
 portable-pty = "0.9"
-notify = "8.2"
+notify = "9.0"
 libc = "0.2"
 
 [dev-dependencies]
