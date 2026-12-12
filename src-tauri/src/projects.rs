@@ -44,7 +44,8 @@ pub struct Store {
     pub chat_names: HashMap<String, String>,
     pub hooks_prompt_dismissed: bool,
     pub open_chats: Vec<OpenChat>,
-    /// "Not mentioned" items the user has dealt with, oldest first.
+    /// "Not mentioned" items the user has dealt with and new features they
+    /// checked, oldest first.
     pub dismissed: Vec<String>,
 }
 

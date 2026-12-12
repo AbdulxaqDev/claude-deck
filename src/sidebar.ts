@@ -53,7 +53,10 @@ export interface SidebarModel {
   hooks: { enabled: boolean; partial: boolean; error: string | null } | null;
   showHooksPrompt: boolean;
   update: UpdateState;
-  view: "chat" | "inbox" | "today";
+  view: "chat" | "inbox" | "today" | "news";
+  version: string;
+  /** New features the user hasn't checked yet. */
+  newsCount: number;
   inboxCount: number;
 }
 
@@ -73,6 +76,7 @@ export interface SidebarActions {
   openHooks(): void;
   openInbox(): void;
   openToday(): void;
+  openNews(): void;
   dismissHooksPrompt(): void;
   installUpdate(): void;
   dismissUpdate(): void;
@@ -153,6 +157,14 @@ export class Sidebar {
     today.appendChild(h("span", "meta", "⌘D"));
     today.title = "What Claude did today, per project";
     clickable(today, "today", () => this.a.openToday());
+    if (m.newsCount || m.view === "news") {
+      const news = nav.appendChild(h("div", `sb-item nav${m.view === "news" ? " active" : ""}`));
+      news.appendChild(h("span", "st nav-ico", "✦"));
+      news.appendChild(h("span", "label", "What's new"));
+      if (m.newsCount) news.appendChild(h("span", "meta", `${m.newsCount} to try`));
+      news.title = "What this version added, and how to try it";
+      clickable(news, "news", () => this.a.openNews());
+    }
 
     const scroll = r.appendChild(h("div", "sb-scroll"));
     if (m.current) {
@@ -215,6 +227,9 @@ export class Sidebar {
       h("span", "grow", state === "on" ? "Live status on" : state === "err" ? "Live status: problem" : "Live status off"),
     );
     if (m.hooks?.error) row.title = m.hooks.error;
+    const ver = row.appendChild(h("button", "link", `v${m.version}`));
+    ver.title = "What's new";
+    ver.onclick = () => this.a.openNews();
     const set = row.appendChild(h("button", "link", "Setup"));
     set.onclick = () => this.a.openHooks();
   }

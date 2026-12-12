@@ -338,6 +338,14 @@ export class Desk {
     return row;
   }
 
+  renderPage(content: HTMLElement) {
+    const scroll = this.root.querySelector(".desk-scroll")?.scrollTop ?? 0;
+    const page = h("div", "desk-scroll");
+    page.appendChild(content);
+    this.root.replaceChildren(page);
+    requestAnimationFrame(() => (page.scrollTop = scroll));
+  }
+
   renderToday(list: RecapProject[] | null, err: string, openSession: (project: string, s: RecapSession) => void) {
     const r = this.root;
     const scroll = r.querySelector(".desk-scroll")?.scrollTop ?? 0;

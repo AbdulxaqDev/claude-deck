@@ -85,6 +85,8 @@ Claude Deck is built around that:
 - **Today (⌘D)**: what Claude did today in each project: chats, prompts, files changed
   and the final report of each conversation.
 - **Your chats come back** after a restart or an update, paused until you click them.
+- **What's new**: after an update, each new feature comes with steps to try it, and buttons
+  for "It works" or "Problem".
 - **Live step line**: under each chat's name in the sidebar, what it's doing right now
   (`Edit src/api.ts`, `Bash npm test`…), or how it ended (`12 tests passed · 3 files`).
 

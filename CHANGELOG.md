@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.6.0] - 2026-12-12
+
+### Added
+- **What's new**: after an update, a page shows each new feature, how to try it, and buttons
+  for "It works" or "Problem". Open it any time from the version number at the bottom of the
+  sidebar or the Claude Deck menu.
+
+### Fixed
+- A chat no longer keeps its spinner when you press Esc before Claude has answered. Claude
+  Code often records nothing in that case, so Deck now also watches the terminal go quiet.
+
 ## [0.5.0] - 2026-12-12
 
 ### Added

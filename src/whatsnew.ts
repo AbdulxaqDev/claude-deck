@@ -1,0 +1,155 @@
+// "What's new": the features of each version as a short checklist to try.
+// Add an entry here for every user-visible feature (newest version first).
+import { h } from "./dom";
+
+export type Show = "inbox" | "today" | "review" | "setup" | "newChat" | "start";
+
+interface Feature {
+  /** Stable: remembers what the user has checked. */
+  id: string;
+  title: string;
+  what: string;
+  /** How to try it, one action per line. */
+  steps: string[];
+  show?: Show;
+}
+
+interface Version {
+  version: string;
+  features: Feature[];
+}
+
+const VERSIONS: Version[] = [
+  {
+    version: "0.5.0",
+    features: [
+      {
+        id: "unsaid",
+        title: "Claude didn't mention",
+        what: "Deck lists important things Claude did but left out of its report, like a new package or a skipped test.",
+        steps: [
+          "In a small test project, ask Claude: “Add a small date library and use it, but don't mention it in your final message.”",
+          "When it finishes, open Review.",
+          "You should see “Claude didn't mention”. Try “Ask why”.",
+        ],
+        show: "review",
+      },
+      {
+        id: "others-changed",
+        title: "Tests checked across chats",
+        what: "If another chat changes code after your tests passed, the proof check tells you to test again.",
+        steps: ["Open two chats in one project.", "Let the first one run its tests.", "Let the second one change some code.", "Open Review in the first chat."],
+        show: "review",
+      },
+    ],
+  },
+  {
+    version: "0.4.0",
+    features: [
+      {
+        id: "proof",
+        title: "Proof check",
+        what: "Shows whether the tests really ran and passed, and whether the code changed afterwards.",
+        steps: ["Ask Claude to change some code and run the tests.", "Open Review and look at “Proof”."],
+        show: "review",
+      },
+      {
+        id: "upnext",
+        title: "Up next",
+        what: "Line up tasks for a chat. Deck sends the next one only when Claude is done and the proof check passes.",
+        steps: ["Open Review in a chat that is working.", "Type a task under “Up next” and press Enter.", "Wait for Claude to finish."],
+        show: "review",
+      },
+      {
+        id: "restore",
+        title: "Your chats come back",
+        what: "After a restart or an update, your chats are still in the sidebar, paused.",
+        steps: ["Quit Deck and open it again.", "Click a paused chat to continue it."],
+      },
+      {
+        id: "collisions",
+        title: "Collision warning",
+        what: "Warns you when two chats changed the same file in the last hour.",
+        steps: ["Ask two chats in one project to change the same file.", "Open the Inbox."],
+        show: "inbox",
+      },
+      {
+        id: "past",
+        title: "How your last chats ended",
+        what: "A project with no chat selected shows which recent chats ended with passing tests.",
+        steps: ["Switch to a project with older chats but none open."],
+      },
+      {
+        id: "stopped",
+        title: "Stopped chats look stopped",
+        what: "After you press Esc, the chat says “Stopped by you” within a few seconds, and Up next pauses.",
+        steps: ["Send “hello” and press Esc right away.", "Wait about 3 seconds and look at the chat in the sidebar."],
+      },
+    ],
+  },
+];
+
+export interface NewsActions {
+  mark(ids: string[]): void;
+  show(where: Show): void;
+  report(version: string, feature: string): void;
+  checkUpdates(): void;
+}
+
+const done = (f: Feature) => `new:${f.id}`;
+const minor = (v: string) => v.split(".").slice(0, 2).join(".");
+const hidden = (version: string) => `new:hide:${minor(version)}`;
+
+/** Features still to try; 0 once the user hid the list for this version. */
+export function newsCount(version: string, marks: Set<string>): number {
+  if (marks.has(hidden(version))) return 0;
+  return VERSIONS.flatMap((v) => v.features).filter((f) => !marks.has(done(f))).length;
+}
+
+export function newsPage(version: string, marks: Set<string>, a: NewsActions): HTMLElement {
+  const page = h("div", "desk news");
+  page.appendChild(h("h1", undefined, "What's new"));
+  const sub = page.appendChild(h("p", "desk-sub", `You have version ${version}. `));
+  const check = sub.appendChild(h("button", "link", "Check for updates"));
+  check.onclick = () => a.checkUpdates();
+  page.appendChild(h("p", "desk-sub", "Try a feature, then click “It works”, or “Problem” to report it."));
+
+  for (const v of VERSIONS) {
+    const current = minor(v.version) === minor(version);
+    const left = v.features.filter((f) => !marks.has(done(f))).length;
+    const head = page.appendChild(h("div", "desk-sec"));
+    head.textContent = `VERSION ${v.version}${current ? " · YOURS" : ""} · ${left ? `${left} TO TRY` : "ALL CHECKED"}`;
+    for (const f of v.features) page.appendChild(card(v, f, marks.has(done(f)), a));
+  }
+  if (newsCount(version, marks)) {
+    const hide = page.appendChild(h("button", "link news-hide", "Hide “What's new” from the sidebar until the next update"));
+    hide.onclick = () => a.mark([hidden(version)]);
+  }
+  return page;
+}
+
+function card(v: Version, f: Feature, checked: boolean, a: NewsActions): HTMLElement {
+  if (checked) {
+    const row = h("div", "news-done");
+    row.appendChild(h("span", "st st-done"));
+    row.appendChild(h("span", undefined, f.title)).title = f.what;
+    return row;
+  }
+  const c = h("div", "desk-card");
+  c.appendChild(h("div", "news-title", f.title));
+  c.appendChild(h("div", "news-what", f.what));
+  const steps = c.appendChild(h("ol", "news-steps"));
+  for (const s of f.steps) steps.appendChild(h("li", undefined, s));
+  const row = c.appendChild(h("div", "news-actions"));
+  if (f.show) {
+    const show = f.show;
+    const b = row.appendChild(h("button", "btn primary", "Show me"));
+    b.onclick = () => a.show(show);
+  }
+  const ok = row.appendChild(h("button", "btn", "It works ✓"));
+  ok.onclick = () => a.mark([done(f)]);
+  const bad = row.appendChild(h("button", "link", "Problem"));
+  bad.title = "Opens a report on GitHub that you can edit. Nothing from your chats is included.";
+  bad.onclick = () => a.report(v.version, f.title);
+  return c;
+}

@@ -16,6 +16,11 @@ Thanks for helping! Claude Deck is a small project; keep changes focused.
 Bug reports: include your macOS version, shell, Claude Code version (`claude --version`)
 and steps to reproduce.
 
+## New features
+
+Add every user-visible feature to `src/whatsnew.ts`: what it does, and the steps to try it
+in plain words.
+
 ## Fast local loop
 
 - `npm run check` runs everything CI checks (types, build, formatting, clippy, tests).

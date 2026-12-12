@@ -12,6 +12,7 @@ import { Desk, notePerms, permCard, type Choice, type DeskChat, type PermRequest
 import { holdReason, MAX_QUEUE, type QueueActions, type QueueView } from "./queue";
 import { collisionMessage, findCollisions, pastCard, proofLabel, proofTone, PROVE_REQUEST, settle, type Collision } from "./trust";
 import { important, openUnsaid } from "./unsaid";
+import { newsCount, newsPage, type Show } from "./whatsnew";
 import { ReviewPanel, type ChatSummary, type ReviewTarget } from "./review";
 import {
   Sidebar,
@@ -40,6 +41,10 @@ interface Chat {
   sending: boolean;
   /** Messages to send as soon as Claude finishes its current turn. */
   outbox: string[];
+  /** When the terminal last showed something new. */
+  outputMs: number;
+  /** The user interrupted the last turn. */
+  stopped: boolean;
   /** When the current or last turn started. */
   turnMs: number;
   /** The user has typed something in the terminal prompt without sending it. */
@@ -125,12 +130,12 @@ const S = {
   /** "Not now" on the hooks-update prompt, for this run. */
   hooksUpdateLater: false,
   info: null as AppInfo | null,
-  view: "chat" as "chat" | "inbox" | "today",
+  view: "chat" as "chat" | "inbox" | "today" | "news",
   perms: [] as PermRequest[],
   /** Transcript summaries by session id. */
   summaries: new Map<string, ChatSummary>(),
   reviewOpen: false,
-  /** "Not mentioned" items the user has dealt with. */
+  /** "Not mentioned" items the user has dealt with, and new features they checked. */
   dismissed: new Set<string>(),
   collisions: [] as Collision[],
   /** Collisions the user dismissed or already passed on, by key. */
@@ -180,6 +185,7 @@ const sidebar = new Sidebar($("sidebar"), {
   openHooks: () => void openHooksModal(),
   openInbox: () => setView("inbox"),
   openToday: () => void openToday(),
+  openNews: () => setView("news"),
   installUpdate: () => void installUpdate(),
   dismissUpdate: () => {
     updater.dismiss();
@@ -206,7 +212,7 @@ const desk = new Desk($("desk-view"), {
   sendNext: (id) => void sendNext(id),
   warnBoth: (c) => void warnBoth(c),
   openSetup: () => void openHooksModal(),
-  dismiss: (ids) => dismissUnsaid(ids),
+  dismiss: (ids) => markDone(ids),
   dismissCollision: (c) => {
     settle(c, S.collisionsDone);
     render();
@@ -222,7 +228,7 @@ const review = new ReviewPanel($("review"), {
   close: () => setReview(false),
   queue: (key) => queueFor(key),
   dismissed: S.dismissed,
-  dismiss: (ids) => dismissUnsaid(ids),
+  dismiss: (ids) => markDone(ids),
   changedSince: (key, ms) => changedSince(key, ms),
 });
 
@@ -269,7 +275,7 @@ const chatTone = (sessionId: string) => {
 function chatStep(c: Chat): string | null {
   if (c.asleep) return "Paused · click to continue";
   if (c.exited) return null;
-  const step = stepLine(c.sessionId, c.status);
+  const step = c.stopped && c.status === "idle" ? "Stopped by you" : stepLine(c.sessionId, c.status);
   const n = c.queue.length + c.outbox.length;
   if (!n) return step;
   const next = c.blocked ? `${n} paused` : `${n} up next`;
@@ -288,7 +294,7 @@ function currentCollisions(): Collision[] {
   ], S.collisionsDone);
 }
 
-function dismissUnsaid(ids: string[]) {
+function markDone(ids: string[]) {
   for (const id of ids) S.dismissed.add(id);
   void invoke("dismiss", { ids }).catch(() => {});
   render();
@@ -375,9 +381,11 @@ function render() {
     showHooksPrompt: (!S.hooksPromptDismissed || (!!S.hooks?.partial && !S.hooksUpdateLater)) && !!S.info?.statusSocket,
     update: updater.state,
     view: S.view,
+    version: S.info?.version ?? "",
+    newsCount: newsCount(S.info?.version ?? "", S.dismissed),
     inboxCount: S.chats.filter(needsAttention).length + S.collisions.length,
   });
-  const titles = { inbox: "Inbox", today: "Today" } as const;
+  const titles = { inbox: "Inbox", today: "Today", news: "What's new" } as const;
   $("title-chat").textContent =
     S.view !== "chat"
       ? titles[S.view]
@@ -388,7 +396,7 @@ function render() {
           : S.current
             ? S.current.name
             : "Claude Deck";
-  $("title-path").textContent = S.view !== "chat" ? "All projects" : S.current ? S.current.path.replace(S.info?.home ?? "\0", "~") : "";
+  $("title-path").textContent = S.view === "news" ? "" : S.view !== "chat" ? "All projects" : S.current ? S.current.path.replace(S.info?.home ?? "\0", "~") : "";
   renderEmpty(active || ext);
   renderPermBar(active);
   renderDesk();
@@ -398,7 +406,7 @@ function render() {
 }
 
 // ---------------------------------------------------------------- views
-function setView(v: "chat" | "inbox" | "today") {
+function setView(v: "chat" | "inbox" | "today" | "news") {
   S.view = v;
   S.menuOpen = false;
   $("main").classList.toggle("desk-mode", v !== "chat");
@@ -415,7 +423,34 @@ function renderDesk() {
   // Don't rebuild under the user's fingers (a deny reason being typed).
   if (document.activeElement?.classList.contains("perm-reason") && el.contains(document.activeElement)) return;
   if (S.view === "inbox") desk.renderInbox(deskChats(), S.perms, S.collisions, !!S.hooks?.enabled && !S.info?.statusSocketError);
-  else desk.renderToday(S.recap, S.recapErr, (p, s) => void openRecapSession(p, s));
+  else if (S.view === "news") {
+    desk.renderPage(
+      newsPage(S.info?.version ?? "", S.dismissed, {
+        mark: (ids) => markDone(ids),
+        show: (where) => showFeature(where),
+        report: (version, feature) => void reportProblem(version, feature),
+        checkUpdates: () => void checkForUpdatesManually(),
+      }),
+    );
+  } else desk.renderToday(S.recap, S.recapErr, (p, s) => void openRecapSession(p, s));
+}
+
+/** "Show me" on the What's new page. */
+function showFeature(where: Show) {
+  if (where === "inbox") return setView("inbox");
+  if (where === "today") return void openToday();
+  if (where === "setup") return void openHooksModal();
+  setView("chat");
+  if (where !== "review") return;
+  if (reviewTarget()) setReview(true);
+  else toast("Open or start a chat first, then press Review at the top right.");
+}
+
+/** Open a prefilled GitHub issue with only versions and the feature's name. */
+async function reportProblem(version: string, feature: string) {
+  const body = `**Feature:** ${feature} (added in ${version})\n**Claude Deck:** ${S.info?.version ?? "?"}\n\n**What I did:**\n\n**What happened:**\n\n(Please don't paste private code or chats here. This page is public.)`;
+  const q = new URLSearchParams({ title: `Problem with “${feature}”`, body });
+  await openUrl(`https://github.com/AbdulxaqDev/claude-deck/issues/new?${q}`);
 }
 
 function deskChats(): DeskChat[] {
@@ -722,6 +757,30 @@ function holdQueue(c: Chat, reason: string) {
   review.redraw();
 }
 
+const QUIET = 3000;
+/** After Esc or Ctrl-C: Claude Code often records nothing when a turn is cut short,
+ *  but its terminal, which keeps moving while it works, goes silent. (Measured:
+ *  at most 1.8 s of silence while working.) */
+async function watchForStop(c: Chat) {
+  const pressed = Date.now();
+  const turn = c.turnMs;
+  const busy = () => (c.status === "running" || c.status === "waiting") && c.turnMs === turn && !c.exited;
+  while (busy() && Date.now() - pressed < 60_000) {
+    const quietFor = Date.now() - Math.max(c.outputMs, pressed);
+    if (quietFor < QUIET) {
+      await new Promise((r) => setTimeout(r, QUIET - quietFor + 50));
+      continue;
+    }
+    if (!hasPerm(c) && !c.asks) {
+      c.status = "idle";
+      c.stopped = true;
+      holdIfPending(c, "You stopped Claude");
+      render();
+    }
+    return;
+  }
+}
+
 function holdIfPending(c: Chat, reason: string) {
   if (c.queue.length + c.outbox.length) holdQueue(c, reason);
 }
@@ -733,6 +792,7 @@ function noticeStop(c: Chat, s: ChatSummary) {
   if (c.status !== "running" && c.status !== "waiting") return;
   if (s.stopped === "interrupted") {
     c.status = "idle";
+    c.stopped = true;
     holdIfPending(c, "You stopped Claude");
   } else {
     c.status = "done";
@@ -1047,6 +1107,7 @@ function makeTerminal(chat: Omit<Chat, "term">): ChatTerminal {
         return;
       }
       if (!binary) trackDraft(c, data);
+      if (data === "\x1b" || data === "\x03") void watchForStop(c);
       invoke("pty_write", { chatId: c.id, data, binary }).catch(() => {});
     },
     onResize: (cols, rows) => {
@@ -1064,6 +1125,8 @@ const newChat = (): Omit<Chat, "id" | "project" | "name" | "sessionId" | "status
   waking: false,
   sending: false,
   outbox: [] as string[],
+  outputMs: 0,
+  stopped: false,
   turnMs: 0,
   draft: false,
   asks: 0,
@@ -1210,6 +1273,7 @@ type Launch = { kind: "new" | "resume"; sessionId: string };
 async function spawnPty(chat: Chat, launch: Launch) {
   const ch = new Channel<unknown>();
   ch.onmessage = (m) => {
+    chat.outputMs = Date.now();
     if (m instanceof ArrayBuffer) chat.term.write(new Uint8Array(m));
     else if (m instanceof Uint8Array) chat.term.write(m);
     else if (Array.isArray(m)) chat.term.write(new Uint8Array(m as number[]));
@@ -1561,6 +1625,9 @@ function onMenu(id: string) {
     case "open_project":
       void pickProject();
       break;
+    case "whats_new":
+      setView("news");
+      break;
     case "check_updates":
       void checkForUpdatesManually();
       break;
@@ -1639,6 +1706,7 @@ async function init() {
     }
     if (s === null) c.asks = 0;
     if (s === "waiting" && !c.asks && !hasPerm(c)) c.asks = 1;
+    if (s !== "idle") c.stopped = false;
     if (s === "running") {
       if (prompt || c.status !== "running") c.turnMs = Date.now();
       c.blocked = null;

@@ -755,6 +755,13 @@ fn build_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
         .about(None)
         .item(&MenuItem::with_id(
             app,
+            "whats_new",
+            "What's New",
+            true,
+            None::<&str>,
+        )?)
+        .item(&MenuItem::with_id(
+            app,
             "check_updates",
             "Check for Updates…",
             true,
