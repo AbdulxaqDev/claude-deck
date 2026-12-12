@@ -1,0 +1,284 @@
+// The Inbox (what needs you, across every project) and the Today recap.
+// All user/Claude text goes through textContent or the escaping Markdown renderer.
+import { renderMarkdown } from "./liveview";
+import { relTime, statusIcon, type ChatStatus } from "./sidebar";
+
+export interface PermRequest {
+  id: string;
+  chatId: string;
+  sessionId: string | null;
+  toolName: string;
+  summary: string;
+  detail: string;
+  always: string[];
+  createdMs: number;
+}
+
+export type Choice = "allow" | "allowAlways" | "deny" | "terminal";
+
+export interface DeskChat {
+  id: string;
+  name: string;
+  projectName: string;
+  status: ChatStatus;
+  unread: boolean;
+  exited: boolean;
+  /** External (other terminal) sessions are read-only. */
+  tag?: string;
+  step: string | null;
+  lastAssistant: string | null;
+  files: number;
+  updatedMs: number | null;
+}
+
+export interface DeskActions {
+  decide(id: string, choice: Choice, message?: string): void;
+  open(chatId: string): void;
+  review(chatId: string): void;
+  reply(chatId: string, text: string): void;
+  markRead(chatId: string): void;
+}
+
+export interface RecapSession {
+  sessionId: string;
+  title: string;
+  prompts: number;
+  files: string[];
+  lastAssistant: string | null;
+  updatedMs: number;
+}
+
+export interface RecapProject {
+  path: string;
+  name: string;
+  sessions: RecapSession[];
+}
+
+function h<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+/** First ~n chars of Markdown-ish text as one plain line. */
+function excerpt(s: string, n: number): string {
+  const t = s.replace(/```[\s\S]*?```/g, " ").replace(/[#*`>_-]+/g, " ").replace(/\s+/g, " ").trim();
+  return t.length > n ? `${t.slice(0, n - 1)}…` : t;
+}
+
+export function permCard(p: PermRequest, a: Pick<DeskActions, "decide">, compact = false): HTMLElement {
+  const card = h("div", "perm");
+  const top = card.appendChild(h("div", "perm-top"));
+  top.appendChild(h("span", "perm-icon", "?"));
+  const t = top.appendChild(h("div", "grow"));
+  t.appendChild(h("div", "perm-title", `Claude wants to use ${p.toolName}`));
+  t.appendChild(h("div", "perm-sum", p.summary));
+  if (p.detail && p.detail !== "null") {
+    const det = card.appendChild(h("details", "perm-detail"));
+    if (!compact && p.detail.length < 600) det.open = true;
+    det.appendChild(h("summary", undefined, "Details"));
+    det.appendChild(h("pre", undefined, p.detail));
+  }
+  const reason = h("input", "perm-reason");
+  reason.placeholder = "Optional: tell Claude what to do instead";
+  reason.hidden = true;
+  const row = card.appendChild(h("div", "perm-actions"));
+  const allow = row.appendChild(h("button", "btn primary", "Allow"));
+  allow.onclick = () => a.decide(p.id, "allow");
+  if (p.always.length) {
+    const al = row.appendChild(h("button", "btn", p.always.length === 1 ? p.always[0] : "Always allow"));
+    al.title = p.always.join("\n");
+    al.onclick = () => a.decide(p.id, "allowAlways");
+  }
+  const deny = row.appendChild(h("button", "btn danger", "Deny"));
+  deny.onclick = () => {
+    if (reason.hidden) {
+      reason.hidden = false;
+      deny.textContent = "Deny & send";
+      reason.focus();
+      return;
+    }
+    a.decide(p.id, "deny", reason.value);
+  };
+  reason.onkeydown = (e) => {
+    e.stopPropagation();
+    if (e.key === "Enter") a.decide(p.id, "deny", reason.value);
+    if (e.key === "Escape") {
+      reason.hidden = true;
+      deny.textContent = "Deny";
+    }
+  };
+  row.appendChild(h("span", "grow"));
+  const term = row.appendChild(h("button", "link", "Answer in terminal"));
+  term.title = "Show Claude Code's own prompt in the chat instead";
+  term.onclick = () => a.decide(p.id, "terminal");
+  card.appendChild(reason);
+  return card;
+}
+
+export class Desk {
+  private drafts = new Map<string, string>();
+
+  constructor(
+    private root: HTMLElement,
+    private a: DeskActions,
+  ) {}
+
+  renderInbox(chats: DeskChat[], perms: PermRequest[]) {
+    const focusKey = (document.activeElement as HTMLElement | null)?.dataset?.draft;
+    const r = this.root;
+    const scroll = r.querySelector(".desk-scroll")?.scrollTop ?? 0;
+    r.replaceChildren();
+    const page = r.appendChild(h("div", "desk-scroll"));
+    const inner = page.appendChild(h("div", "desk"));
+    inner.appendChild(h("h1", undefined, "Inbox"));
+
+    const byChat = new Map<string, PermRequest[]>();
+    for (const p of perms) byChat.set(p.chatId, [...(byChat.get(p.chatId) ?? []), p]);
+    const needs = chats.filter((c) => byChat.has(c.id) || (!c.exited && c.status === "waiting") || (c.unread && c.status === "done"));
+    const working = chats.filter((c) => !needs.includes(c) && !c.exited && c.status === "running");
+    const rest = chats.filter((c) => !needs.includes(c) && !working.includes(c));
+
+    inner.appendChild(h("div", "desk-sec", `NEEDS YOU · ${needs.length}`));
+    if (!needs.length) inner.appendChild(h("p", "desk-clear", "All clear — nothing is waiting on you."));
+    for (const c of needs) inner.appendChild(this.needCard(c, byChat.get(c.id) ?? []));
+
+    if (working.length) {
+      inner.appendChild(h("div", "desk-sec", `WORKING · ${working.length}`));
+      for (const c of working) inner.appendChild(this.slimRow(c));
+    }
+    if (rest.length) {
+      inner.appendChild(h("div", "desk-sec", "OTHER CHATS"));
+      for (const c of rest) inner.appendChild(this.slimRow(c));
+    }
+    if (!chats.length) inner.appendChild(h("p", "desk-clear", "No chats open. Open a project and start a chat — everything that needs you shows up here."));
+    requestAnimationFrame(() => {
+      page.scrollTop = scroll;
+      if (focusKey) {
+        const ta = r.querySelector<HTMLTextAreaElement>(`[data-draft="${CSS.escape(focusKey)}"]`);
+        if (ta) {
+          ta.focus();
+          ta.setSelectionRange(ta.value.length, ta.value.length);
+        }
+      }
+    });
+  }
+
+  private head(c: DeskChat, parent: HTMLElement) {
+    const top = parent.appendChild(h("div", "desk-head"));
+    top.appendChild(statusIcon(c));
+    const name = top.appendChild(h("button", "desk-name", c.name));
+    name.onclick = () => this.a.open(c.id);
+    top.appendChild(h("span", "desk-proj", c.projectName));
+    if (c.tag) top.appendChild(h("span", "tag", c.tag));
+    top.appendChild(h("span", "grow"));
+    if (c.updatedMs) top.appendChild(h("span", "desk-time", relTime(c.updatedMs)));
+  }
+
+  private needCard(c: DeskChat, perms: PermRequest[]): HTMLElement {
+    const card = h("div", "desk-card");
+    this.head(c, card);
+    for (const p of perms) card.appendChild(permCard(p, this.a));
+    if (!perms.length && c.status === "waiting") {
+      card.appendChild(h("div", "desk-why", "Waiting for your answer in the chat"));
+      if (c.lastAssistant) card.appendChild(this.report(c.lastAssistant));
+    } else if (!perms.length) {
+      card.appendChild(h("div", "desk-why done", c.files ? `Finished · ${c.files} file${c.files === 1 ? "" : "s"} changed` : "Finished"));
+      if (c.lastAssistant) card.appendChild(this.report(c.lastAssistant));
+    }
+    const actions = card.appendChild(h("div", "desk-actions"));
+    if (!c.tag && !perms.length) {
+      const ta = actions.appendChild(h("textarea", "desk-reply"));
+      ta.rows = 1;
+      ta.placeholder = "Reply to Claude…  (Enter to send)";
+      ta.dataset.draft = c.id;
+      ta.value = this.drafts.get(c.id) ?? "";
+      ta.oninput = () => this.drafts.set(c.id, ta.value);
+      ta.onkeydown = (e) => {
+        e.stopPropagation();
+        if (e.key === "Enter" && !e.shiftKey) {
+          e.preventDefault();
+          const text = ta.value.trim();
+          if (!text) return;
+          this.drafts.delete(c.id);
+          this.a.reply(c.id, text);
+        }
+      };
+    }
+    const btns = actions.appendChild(h("div", "row"));
+    const open = btns.appendChild(h("button", "btn", "Open chat"));
+    open.onclick = () => this.a.open(c.id);
+    if (c.files) {
+      const rv = btns.appendChild(h("button", "btn", "Review changes"));
+      rv.onclick = () => this.a.review(c.id);
+    }
+    if (c.unread && !perms.length && c.status === "done") {
+      const mr = btns.appendChild(h("button", "link", "Mark as read"));
+      mr.onclick = () => this.a.markRead(c.id);
+    }
+    return card;
+  }
+
+  private report(text: string): HTMLElement {
+    const det = h("details", "desk-report");
+    det.appendChild(h("summary", undefined, excerpt(text, 220)));
+    const body = det.appendChild(h("div", "md"));
+    body.innerHTML = renderMarkdown(text); // escaped by renderMarkdown
+    return det;
+  }
+
+  private slimRow(c: DeskChat): HTMLElement {
+    const row = h("div", "desk-slim");
+    this.head(c, row);
+    if (c.step) row.appendChild(h("div", "desk-step", c.step));
+    row.onclick = (e) => {
+      if ((e.target as HTMLElement).closest("button")) return;
+      this.a.open(c.id);
+    };
+    return row;
+  }
+
+  renderToday(list: RecapProject[] | null, err: string, openSession: (project: string, s: RecapSession) => void) {
+    const r = this.root;
+    r.replaceChildren();
+    const page = r.appendChild(h("div", "desk-scroll"));
+    const inner = page.appendChild(h("div", "desk"));
+    inner.appendChild(h("h1", undefined, "Today"));
+    const date = new Date().toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" });
+    if (err) inner.appendChild(h("p", "error", err));
+    if (!list) {
+      inner.appendChild(h("p", "desk-clear", "Reading today's conversations…"));
+      return;
+    }
+    const sessions = list.reduce((n, p) => n + p.sessions.length, 0);
+    const prompts = list.reduce((n, p) => n + p.sessions.reduce((m, s) => m + s.prompts, 0), 0);
+    const files = new Set(list.flatMap((p) => p.sessions.flatMap((s) => s.files.map((f) => `${p.path}/${f}`)))).size;
+    inner.appendChild(
+      h("p", "desk-sub", `${date} · ${sessions} chat${sessions === 1 ? "" : "s"} · ${prompts} prompt${prompts === 1 ? "" : "s"} · ${files} file${files === 1 ? "" : "s"} changed across ${list.length} project${list.length === 1 ? "" : "s"}`),
+    );
+    if (!list.length) inner.appendChild(h("p", "desk-clear", "No Claude Code activity yet today in your recent projects."));
+    for (const p of list) {
+      const sec = inner.appendChild(h("div", "desk-sec"));
+      sec.textContent = p.name.toUpperCase();
+      sec.title = p.path;
+      for (const s of p.sessions) {
+        const card = inner.appendChild(h("div", "desk-card recap"));
+        const top = card.appendChild(h("div", "desk-head"));
+        const name = top.appendChild(h("button", "desk-name", s.title));
+        name.title = "Open this conversation";
+        name.onclick = () => openSession(p.path, s);
+        top.appendChild(h("span", "grow"));
+        top.appendChild(h("span", "desk-time", relTime(s.updatedMs)));
+        const meta = card.appendChild(h("div", "desk-why"));
+        meta.textContent = `${s.prompts} prompt${s.prompts === 1 ? "" : "s"}${s.files.length ? ` · ${s.files.length} file${s.files.length === 1 ? "" : "s"}` : ""}`;
+        if (s.files.length) {
+          const fl = card.appendChild(h("div", "desk-files"));
+          for (const f of s.files.slice(0, 12)) fl.appendChild(h("code", undefined, f));
+          if (s.files.length > 12) fl.appendChild(h("span", "rv-dim", `+${s.files.length - 12} more`));
+        }
+        if (s.lastAssistant) card.appendChild(this.report(s.lastAssistant));
+      }
+    }
+  }
+}

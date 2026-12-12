@@ -1,0 +1,371 @@
+// Review panel: what a chat is doing and what it changed. Diffs are read-only;
+// clicking a line adds a review comment that can be sent back to the chat.
+import { invoke } from "@tauri-apps/api/core";
+import { renderMarkdown } from "./liveview";
+import { relTime } from "./sidebar";
+import { highlightLine, langFor, parseDiff, type DiffLine } from "./diff";
+
+export interface FileTouch {
+  path: string;
+  rel: string | null;
+  edits: number;
+  created: boolean;
+}
+
+export interface ChatSummary {
+  goal: string | null;
+  lastPrompt: string | null;
+  currentStep: string | null;
+  lastAssistant: string | null;
+  prompts: number;
+  toolCalls: number;
+  files: FileTouch[];
+  startedMs: number | null;
+  updatedMs: number | null;
+}
+
+export interface FileDiff {
+  rel: string;
+  status: string;
+  diff: string;
+  additions: number;
+  deletions: number;
+  binary: boolean;
+  source: string;
+}
+
+export interface Changes {
+  git: boolean;
+  files: FileDiff[];
+}
+
+export interface ReviewTarget {
+  /** Chat id (Deck chat) or "ext:<session>" (external, read-only). */
+  key: string;
+  project: string;
+  sessionId: string;
+  name: string;
+  /** Deck chats can receive comments and hand-offs. */
+  canSend: boolean;
+  /** Other Deck chats of the project (hand-off targets). */
+  others: { id: string; name: string }[];
+}
+
+export interface ReviewActions {
+  send(chatKey: string, text: string): void;
+  close(): void;
+}
+
+interface Comment {
+  file: string;
+  /** Index of the diff line it is attached to (display only). */
+  idx: number;
+  line?: number;
+  code: string;
+  text: string;
+}
+
+function h<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+export function composeReview(comments: Comment[]): string {
+  const lines = ["Review comments on your changes (from Claude Deck):", ""];
+  comments.forEach((c, i) => {
+    const where = c.line ? `${c.file}:${c.line}` : c.file;
+    const code = c.code.trim().slice(0, 160);
+    lines.push(`${i + 1}. ${where}${code ? ` — \`${code.replace(/`/g, "'")}\`` : ""}`);
+    for (const t of c.text.trim().split("\n")) lines.push(`   ${t}`);
+  });
+  lines.push("", "Please address these.");
+  return lines.join("\n");
+}
+
+export function composeHandoff(from: string, s: ChatSummary): string {
+  const parts = [`Context hand-off from the chat “${from}” (via Claude Deck):`, ""];
+  if (s.goal) parts.push(`Its task: ${s.goal}`, "");
+  const files = s.files.map((f) => f.rel ?? f.path);
+  if (files.length) parts.push(`Files it changed: ${files.slice(0, 30).join(", ")}`, "");
+  if (s.lastAssistant) parts.push("Its latest report:", s.lastAssistant.slice(0, 4000), "");
+  parts.push("Take this into account for your work. Reply briefly that you have it.");
+  return parts.join("\n");
+}
+
+export class ReviewPanel {
+  private target: ReviewTarget | null = null;
+  private summary: ChatSummary | null = null;
+  private changes: Changes | null = null;
+  private error = "";
+  private loading = false;
+  private expanded = new Set<string>();
+  private comments = new Map<string, Comment[]>();
+  private editing: { file: string; idx: number } | null = null;
+  private seq = 0;
+
+  constructor(
+    private root: HTMLElement,
+    private a: ReviewActions,
+  ) {}
+
+  get key() {
+    return this.target?.key ?? null;
+  }
+
+  summaryFor() {
+    return this.summary;
+  }
+
+  async show(t: ReviewTarget) {
+    const same = this.target?.key === t.key;
+    this.target = t;
+    if (!same) {
+      this.summary = null;
+      this.changes = null;
+      this.expanded.clear();
+      this.editing = null;
+    }
+    this.root.hidden = false;
+    await this.refresh();
+  }
+
+  hide() {
+    this.root.hidden = true;
+    this.target = null;
+  }
+
+  /** Re-read summary + diffs (debounce at the caller). */
+  async refresh() {
+    const t = this.target;
+    if (!t) return;
+    const seq = ++this.seq;
+    this.loading = true;
+    if (!this.summary) this.render();
+    try {
+      const [summary, changes] = await Promise.all([
+        invoke<ChatSummary>("chat_summary", { project: t.project, sessionId: t.sessionId }),
+        invoke<Changes>("chat_changes", { project: t.project, sessionId: t.sessionId }),
+      ]);
+      if (seq !== this.seq || this.target?.key !== t.key) return;
+      const first = !this.changes;
+      this.summary = summary;
+      this.changes = changes;
+      this.error = "";
+      if (first && changes.files.length <= 3) for (const f of changes.files) this.expanded.add(f.rel);
+    } catch (e) {
+      if (seq !== this.seq) return;
+      this.error = String(e);
+    }
+    this.loading = false;
+    if (!this.editing) this.render();
+  }
+
+  private render() {
+    const t = this.target;
+    const r = this.root;
+    const scrollTop = r.querySelector(".rv-scroll")?.scrollTop ?? 0;
+    r.replaceChildren();
+    if (!t) return;
+    const head = r.appendChild(h("div", "rv-head"));
+    head.appendChild(h("span", "grow", "Review"));
+    const re = head.appendChild(h("button", "icon", "↻"));
+    re.title = "Refresh";
+    re.onclick = () => void this.refresh();
+    const x = head.appendChild(h("button", "icon", "×"));
+    x.title = "Close review (⌘E)";
+    x.onclick = () => this.a.close();
+
+    const scroll = r.appendChild(h("div", "rv-scroll"));
+    if (this.error) scroll.appendChild(h("p", "error pad", this.error));
+    const s = this.summary;
+    if (!s) {
+      scroll.appendChild(h("p", "rv-dim pad", this.loading ? "Reading the conversation…" : "No conversation yet."));
+      return;
+    }
+    scroll.appendChild(this.summaryCard(t, s));
+    scroll.appendChild(this.changesList(t));
+    requestAnimationFrame(() => (scroll.scrollTop = scrollTop));
+
+    const list = this.comments.get(t.key) ?? [];
+    if (list.length && t.canSend) {
+      const foot = r.appendChild(h("div", "rv-foot"));
+      foot.appendChild(h("span", "grow", `${list.length} comment${list.length === 1 ? "" : "s"}`));
+      const clear = foot.appendChild(h("button", "btn", "Discard"));
+      clear.onclick = () => {
+        this.comments.delete(t.key);
+        this.render();
+      };
+      const send = foot.appendChild(h("button", "btn primary", "Send to chat"));
+      send.onclick = () => {
+        this.a.send(t.key, composeReview(list));
+        this.comments.delete(t.key);
+        this.render();
+      };
+    }
+  }
+
+  private summaryCard(t: ReviewTarget, s: ChatSummary): HTMLElement {
+    const card = h("div", "rv-card");
+    card.appendChild(h("div", "rv-label", "TASK"));
+    card.appendChild(h("div", "rv-goal", s.goal ?? "—"));
+    if (s.lastPrompt && s.lastPrompt !== s.goal) {
+      card.appendChild(h("div", "rv-label", "LATEST ASK"));
+      card.appendChild(h("div", "rv-text", s.lastPrompt));
+    }
+    if (s.currentStep) {
+      card.appendChild(h("div", "rv-label", "NOW"));
+      card.appendChild(h("div", "rv-text", s.currentStep));
+    }
+    const stats = card.appendChild(h("div", "rv-stats"));
+    const add = (v: string) => stats.appendChild(h("span", undefined, v));
+    add(`${s.prompts} prompt${s.prompts === 1 ? "" : "s"}`);
+    add(`${s.toolCalls} tool call${s.toolCalls === 1 ? "" : "s"}`);
+    add(`${s.files.length} file${s.files.length === 1 ? "" : "s"} touched`);
+    if (s.updatedMs) add(`active ${relTime(s.updatedMs)}${relTime(s.updatedMs) === "now" ? "" : " ago"}`);
+
+    if (s.lastAssistant) {
+      const det = card.appendChild(h("details", "rv-report"));
+      det.appendChild(h("summary", undefined, "Latest report"));
+      const body = det.appendChild(h("div", "md"));
+      body.innerHTML = renderMarkdown(s.lastAssistant); // escaped by renderMarkdown
+    }
+    if (t.others.length && (s.lastAssistant || s.files.length)) {
+      const row = card.appendChild(h("div", "rv-handoff"));
+      const sel = row.appendChild(h("select"));
+      sel.appendChild(h("option", undefined, "Hand off to chat…")).value = "";
+      for (const o of t.others) sel.appendChild(h("option", undefined, o.name)).value = o.id;
+      const go = row.appendChild(h("button", "btn", "Send context"));
+      go.title = "Paste this chat's task, changed files and latest report into another chat";
+      go.onclick = () => {
+        if (!sel.value) return;
+        this.a.send(sel.value, composeHandoff(t.name, s));
+        sel.value = "";
+      };
+    }
+    return card;
+  }
+
+  private changesList(t: ReviewTarget): HTMLElement {
+    const box = h("div", "rv-changes");
+    const c = this.changes;
+    const files = c?.files ?? [];
+    const head = box.appendChild(h("div", "rv-label pad"));
+    const adds = files.reduce((n, f) => n + f.additions, 0);
+    const dels = files.reduce((n, f) => n + f.deletions, 0);
+    head.textContent = `CHANGES · ${files.length} file${files.length === 1 ? "" : "s"}`;
+    if (files.length) {
+      head.appendChild(h("span", "add", ` +${adds}`));
+      head.appendChild(h("span", "del", ` −${dels}`));
+    }
+    if (c && !c.git && files.length) box.appendChild(h("p", "rv-dim pad", "Not a git repository — showing the edits recorded in the conversation."));
+    if (!files.length) box.appendChild(h("p", "rv-dim pad", "This chat hasn't changed any files."));
+    for (const f of files) box.appendChild(this.fileBlock(t, f));
+    return box;
+  }
+
+  private fileBlock(t: ReviewTarget, f: FileDiff): HTMLElement {
+    const wrap = h("div", "rv-file");
+    const row = wrap.appendChild(h("div", "rv-file-head"));
+    const open = this.expanded.has(f.rel);
+    row.appendChild(h("span", "chev", open ? "▾" : "▸"));
+    const name = row.appendChild(h("span", "path"));
+    const slash = f.rel.lastIndexOf("/");
+    if (slash >= 0) name.appendChild(h("span", "dir", f.rel.slice(0, slash + 1)));
+    name.appendChild(h("span", "base", f.rel.slice(slash + 1)));
+    if (f.status !== "modified") row.appendChild(h("span", `badge ${f.status}`, f.status));
+    row.appendChild(h("span", "add", `+${f.additions}`));
+    row.appendChild(h("span", "del", `−${f.deletions}`));
+    row.onclick = () => {
+      if (open) this.expanded.delete(f.rel);
+      else this.expanded.add(f.rel);
+      this.render();
+    };
+    if (!open) return wrap;
+    if (f.binary) {
+      wrap.appendChild(h("p", "rv-dim pad", "Binary file"));
+      return wrap;
+    }
+    if (!f.diff) {
+      wrap.appendChild(h("p", "rv-dim pad", f.status === "unchanged" ? "No uncommitted changes (already committed or reverted)." : f.status === "outside" ? "Outside the project folder." : "No diff."));
+      return wrap;
+    }
+    const lang = langFor(f.rel);
+    const table = wrap.appendChild(h("div", "rv-diff"));
+    const lines = parseDiff(f.diff);
+    const comments = (this.comments.get(t.key) ?? []).filter((c) => c.file === f.rel);
+    lines.forEach((l, idx) => {
+      table.appendChild(this.diffRow(t, f.rel, l, idx, lang));
+      for (const c of comments.filter((c) => c.idx === idx)) {
+        const cm = table.appendChild(h("div", "rv-comment"));
+        cm.appendChild(h("span", "grow", c.text));
+        const del = cm.appendChild(h("button", "icon", "×"));
+        del.title = "Remove comment";
+        del.onclick = () => {
+          const all = this.comments.get(t.key) ?? [];
+          this.comments.set(t.key, all.filter((x) => x !== c));
+          this.render();
+        };
+      }
+      if (this.editing && this.editing.file === f.rel && this.editing.idx === idx) table.appendChild(this.commentBox(t, f.rel, l, idx));
+    });
+    return wrap;
+  }
+
+  private diffRow(t: ReviewTarget, file: string, l: DiffLine, idx: number, lang: string | null): HTMLElement {
+    const row = h("div", `dl ${l.kind}`);
+    const no = l.kind === "del" ? l.oldNo : l.newNo;
+    row.appendChild(h("span", "no", no === undefined || l.kind === "hunk" || l.kind === "meta" ? "" : String(no)));
+    row.appendChild(h("span", "sign", l.kind === "add" ? "+" : l.kind === "del" ? "−" : ""));
+    const code = row.appendChild(h("span", "code"));
+    const hl = l.kind === "hunk" || l.kind === "meta" ? null : highlightLine(l.text, lang);
+    if (hl !== null) code.innerHTML = hl; // escaped by highlight.js
+    else code.textContent = l.text;
+    if (t.canSend && (l.kind === "add" || l.kind === "ctx" || l.kind === "del")) {
+      row.classList.add("commentable");
+      row.title = "Click to comment on this line";
+      row.onclick = () => {
+        if (window.getSelection()?.toString()) return;
+        this.editing = { file, idx };
+        this.render();
+      };
+    }
+    return row;
+  }
+
+  private commentBox(t: ReviewTarget, file: string, l: DiffLine, idx: number): HTMLElement {
+    const box = h("div", "rv-comment-edit");
+    const ta = box.appendChild(h("textarea"));
+    ta.placeholder = "Comment for Claude — Enter to add, Shift+Enter for a new line, Esc to cancel";
+    ta.rows = 2;
+    const finish = (save: boolean) => {
+      const text = ta.value.trim();
+      if (save && text) {
+        const list = this.comments.get(t.key) ?? [];
+        const c: Comment = { file, line: l.kind === "del" ? undefined : l.newNo, code: l.text, text, idx };
+        list.push(c);
+        this.comments.set(t.key, list);
+      }
+      this.editing = null;
+      this.render();
+    };
+    ta.onkeydown = (e) => {
+      e.stopPropagation();
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        finish(true);
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        finish(false);
+      }
+    };
+    const row = box.appendChild(h("div", "row"));
+    const cancel = row.appendChild(h("button", "btn", "Cancel"));
+    cancel.onclick = () => finish(false);
+    const ok = row.appendChild(h("button", "btn primary", "Add comment"));
+    ok.onclick = () => finish(true);
+    requestAnimationFrame(() => ta.focus());
+    return box;
+  }
+}

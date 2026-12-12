@@ -1,6 +1,6 @@
 [package]
 name = "claude-deck"
-version = "0.1.2"
+version = "0.2.0"
 description = "Multi-chat sidebar desktop app for Claude Code (macOS)"
 authors = ["AbdulxaqDev"]
 license = "MIT"

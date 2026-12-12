@@ -1,4 +1,6 @@
-# Claude Deck — a multi-chat sidebar desktop app for Claude Code (macOS, Rust + Tauri)
+# Claude Deck — a desk for directing many Claude Code agents (macOS, Rust + Tauri)
+
+> **Claude does the work. Deck is where you direct it.**
 
 **Claude Deck** is a free, open-source **Claude Code GUI** for macOS: a lightweight
 **Claude Code session manager** that lets you run **multiple Claude Code sessions** side by
@@ -12,11 +14,54 @@ terminal tabs.
 
 > The image above is a layout mockup. A real screenshot (`docs/screenshot.png`) is still TODO.
 
-> **Early preview (v0.1.0):** core features work and are tested, but real-world testing is
+> **Early preview:** core features work and are tested, but real-world testing is
 > just starting. If no release `.dmg` is published yet, [build from source](#build-from-source).
 > Bug reports are welcome in [Issues](https://github.com/AbdulxaqDev/claude-deck/issues).
 
+## Philosophy
+
+Coding with Claude Code has changed the job. You don't type most of the code any more;
+you run several Claude chats at once and decide what they should do, whether to let
+them do it, and whether what they did is good. The hard part isn't the code. It's your
+**attention**.
+
+Claude Deck is built around that:
+
+1. **Your attention is what's scarce.** Deck brings you to what needs you (a permission
+   request, a question, a finished task) and keeps everything else quiet.
+2. **Show results, not logs.** Every chat can be read in five seconds: its task, what
+   it's doing now, and what it changed. The full transcript is there when you want it.
+3. **Review, don't edit.** Deck isn't an editor. You read the change, comment on a line,
+   and send it back, like a code review.
+4. **The terminal stays the engine.** Deck runs the official `claude` CLI unchanged. It
+   adds oversight on top and never replaces Claude Code.
+5. **Local and private.** No account, no cloud, no telemetry.
+
 ## Features
+
+### Directing your Claudes
+
+- **Inbox (⌘I)**: one list of everything that needs you, across all projects. That covers
+  permission requests, chats waiting for an answer, and finished chats with their final
+  report. Reply to a finished chat without opening it, or jump straight into it.
+- **Approve from Deck**: when Claude asks for permission (run a command, edit a file, fetch
+  a URL), Deck shows the request with **Allow**, **Always allow** (Claude Code's own
+  suggested rule), **Deny** (with an optional "do this instead" message) or **Answer in
+  terminal**. It appears above the chat and in the Inbox, and the Dock icon bounces when
+  Deck is in the background.
+- **Review (⌘E)**: a side panel per chat with its task, latest request, what it's doing
+  now, stats and its latest report. Below that are **the files it changed**, with a
+  syntax-highlighted diff (from git, or rebuilt from the conversation outside a git repo).
+- **Line comments**: click any diff line, write a comment, collect a few, and **Send to
+  chat**. Claude gets them as one review message with file and line references.
+- **Hand-off**: send a chat's task, changed files and latest report to another chat in
+  one click, so parallel chats stay in sync.
+- **Today (⌘D)**: what Claude did today in each project: chats, prompts, files changed
+  and the final report of each conversation.
+- **Live step line**: under each chat's name in the sidebar, what it's doing right now
+  (`Edit src/api.ts`, `Bash npm test`…) or `Done · 3 files changed`.
+
+### Running chats
 
 - **Projects**: open any folder; recent projects are remembered and shown in a switcher
   at the top of the sidebar.
@@ -328,7 +373,8 @@ portable, but this hasn't been tested on other platforms.
 - Resizable sidebar, light theme, font settings
 - Search in terminal and in history
 - Drag to reorder chats; pin projects
-- Notifications when a background chat needs input
+- Native notifications when a background chat needs you
+- Approve from the Inbox for chats running in other terminals
 - Notarized builds; Linux support
 
 ## Contributing

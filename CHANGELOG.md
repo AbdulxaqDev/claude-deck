@@ -4,6 +4,44 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - 2026-12-12
+
+Claude Deck becomes a desk for directing many Claude chats: see what needs you,
+approve, review and send feedback without reading terminals.
+
+### Added
+- **Inbox** (⌘I): one list of everything that needs you across all projects (permission
+  requests, chats waiting for an answer, finished chats with their latest report), with
+  inline reply and "Open chat", plus what is still working.
+- **Approve permission requests from Deck**: a `PermissionRequest` hook forwards Claude
+  Code's permission prompts to the app. Allow, Always allow (Claude Code's suggested
+  rule), Deny with a message, or Answer in terminal. The request is shown above the chat
+  and in the Inbox; the Dock icon bounces when Deck is in the background. If Deck isn't
+  running, or the request is dismissed, Claude Code's normal terminal prompt is used.
+- **Review panel** (⌘E): the chat's task, latest request, current step, stats and latest
+  report, plus every file it changed with a syntax-highlighted diff (git working tree vs
+  HEAD; reconstructed from the conversation outside git).
+- **Line comments** on diffs, sent back to the chat as one review message.
+- **Hand-off**: paste one chat's task, changed files and report into another chat.
+- **Today** (⌘D): a per-project recap of today's conversations.
+- Sidebar chats show a live one-line step ("Edit src/a.ts", "Done · 3 files changed").
+- macOS folder-access descriptions (Documents, Desktop, Downloads, external and network
+  volumes), so macOS asks for access instead of silently failing with
+  "getcwd: Operation not permitted".
+
+### Changed
+- The hooks setup adds one more entry (`PermissionRequest`). Existing installs show an
+  "update the hooks" prompt; clicking Enable adds only the new entry.
+
+### Security
+- Approvals use a second private unix socket (0600 in a 0700 directory). The hook client
+  is the app binary itself (`--deck-permission-hook`); it only talks to the socket named
+  by the chat's environment and prints nothing on any error.
+- Text sent to chats (replies, review comments, hand-offs) is stripped of control
+  characters and pasted with bracketed paste, so it can't inject terminal escape sequences.
+- Diffs run git with external diff, textconv, fsmonitor, hooks and pager disabled,
+  literal pathspecs, and a 5 s timeout. Only files inside the project folder are diffed.
+
 ## [0.1.2] - 2026-12-12
 
 ### Added

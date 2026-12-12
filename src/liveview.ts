@@ -25,6 +25,8 @@ export function escapeHtml(s: string): string {
 }
 
 function inline(s: string): string {
+  // **`code`** → `code` (bold around inline code adds nothing).
+  s = s.replace(/\*\*(`[^`\n]+`)\*\*/g, "$1");
   const parts = s.split(/(`[^`\n]+`)/g);
   return parts
     .map((p) => {

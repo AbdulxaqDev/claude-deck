@@ -106,9 +106,11 @@ fn cleanup_stale(dir: &Path) {
     for e in rd.flatten() {
         let name = e.file_name();
         let Some(name) = name.to_str() else { continue };
+        // deck-<pid>.sock and deck-<pid>-perm.sock
         let Some(pid) = name
             .strip_prefix("deck-")
             .and_then(|r| r.strip_suffix(".sock"))
+            .map(|r| r.strip_suffix("-perm").unwrap_or(r))
         else {
             continue;
         };

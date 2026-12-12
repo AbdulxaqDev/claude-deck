@@ -1,10 +1,12 @@
 // Prevents an additional console window on Windows in release; harmless on macOS.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod approvals;
 mod external;
 mod fsutil;
 mod history;
 mod hooks;
+mod insight;
 mod projects;
 mod pty;
 mod state_sock;
@@ -220,6 +222,8 @@ struct AppState {
     sock_path: PathBuf,
     sock_ok: bool,
     sock_error: Option<String>,
+    perm_sock: Option<PathBuf>,
+    approvals: approvals::Approvals,
     pty: Arc<pty::PtyManager>,
     projects: Projects,
     history: HistoryCache,
@@ -227,6 +231,8 @@ struct AppState {
     watched: Arc<Mutex<Option<String>>>,
     /// Open read-only live views, keyed by view id.
     live: LiveViews,
+    /// Transcript summaries keyed by path, valid while (size, mtime) match.
+    summaries: Mutex<HashMap<PathBuf, (u64, std::time::SystemTime, insight::ChatSummary)>>,
     _watcher: Mutex<Option<notify::RecommendedWatcher>>,
 }
 
@@ -384,6 +390,10 @@ fn pty_spawn(
             "CLAUDE_DECK_SOCK".into(),
             st.sock_path.display().to_string(),
         ));
+        if let (Some(p), Ok(exe)) = (&st.perm_sock, std::env::current_exe()) {
+            env.push((approvals::ENV_SOCK.into(), p.display().to_string()));
+            env.push((approvals::ENV_APP.into(), exe.display().to_string()));
+        }
     }
     let cmd = pty::build_command(&pty::SpawnOpts {
         cwd: &cwd,
@@ -438,7 +448,98 @@ fn pty_kill_all(st: State<AppState>) {
 
 #[tauri::command]
 fn pty_kill(st: State<AppState>, chat_id: String) {
+    st.approvals.release_chat(Some(&chat_id));
     st.pty.kill(&chat_id);
+}
+
+/// Transcript path of a session of an allowed project.
+fn session_transcript(st: &AppState, project: &str, session_id: &str) -> Result<(PathBuf, PathBuf), String> {
+    validate::require_uuid(session_id)?;
+    let canon = allowed_project(st, project)?;
+    let path = history::project_sessions_dir(&st.claude_projects, project)
+        .join(format!("{session_id}.jsonl"));
+    Ok((canon, path))
+}
+
+fn cached_summary(st: &AppState, canon: &Path, path: &Path) -> Result<insight::ChatSummary, String> {
+    let md = std::fs::metadata(path).map_err(|e| format!("no transcript yet: {e}"))?;
+    let key = (md.len(), md.modified().unwrap_or(std::time::UNIX_EPOCH));
+    if let Some((len, mt, s)) = st.summaries.lock().unwrap().get(path) {
+        if (*len, *mt) == key {
+            return Ok(s.clone());
+        }
+    }
+    let s = insight::summarize(path, canon).map_err(|e| e.to_string())?;
+    let mut cache = st.summaries.lock().unwrap();
+    if cache.len() > 200 {
+        cache.clear();
+    }
+    cache.insert(path.to_path_buf(), (key.0, key.1, s.clone()));
+    Ok(s)
+}
+
+#[tauri::command]
+async fn chat_summary(
+    app: AppHandle,
+    project: String,
+    session_id: String,
+) -> Result<insight::ChatSummary, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        let (canon, path) = session_transcript(&st, &project, &session_id)?;
+        cached_summary(&st, &canon, &path)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn chat_changes(
+    app: AppHandle,
+    project: String,
+    session_id: String,
+) -> Result<insight::Changes, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        let (canon, path) = session_transcript(&st, &project, &session_id)?;
+        let s = cached_summary(&st, &canon, &path)?;
+        Ok(insight::changes(&canon, &s.files, &path))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn day_recap(app: AppHandle, since_ms: u64) -> Vec<insight::RecapProject> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        let projects: Vec<String> = st.projects.recent().into_iter().map(|p| p.path).collect();
+        let names = st.projects.chat_names();
+        insight::recap(&st.claude_projects, &projects, since_ms, |p| {
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|id| names.get(id).cloned())
+                .or_else(|| st.history.title_for(p))
+        })
+    })
+    .await
+    .unwrap_or_default()
+}
+
+#[tauri::command]
+fn approvals_pending(st: State<AppState>) -> Vec<approvals::PermRequest> {
+    st.approvals.list()
+}
+
+#[tauri::command]
+fn approval_decide(
+    st: State<AppState>,
+    id: String,
+    choice: approvals::Choice,
+    message: Option<String>,
+) -> Result<(), String> {
+    let message = message.map(|m| m.chars().filter(|c| !c.is_control() || *c == '\n').take(2000).collect());
+    st.approvals.decide(&id, choice, message)
 }
 
 #[tauri::command]
@@ -624,17 +725,25 @@ fn build_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
         )?);
     }
     let chats = chats.build()?;
+    let view = SubmenuBuilder::new(app, "View")
+        .item(&item("show_inbox", "Inbox", "CmdOrCtrl+I")?)
+        .item(&item("show_today", "Today", "CmdOrCtrl+D")?)
+        .item(&item("toggle_review", "Review Changes", "CmdOrCtrl+E")?)
+        .build()?;
     let window = SubmenuBuilder::new(app, "Window")
         .minimize()
         .maximize()
         .fullscreen()
         .build()?;
     MenuBuilder::new(app)
-        .items(&[&app_menu, &file, &edit, &chats, &window])
+        .items(&[&app_menu, &file, &edit, &view, &chats, &window])
         .build()
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some(approvals::HOOK_ARG) {
+        std::process::exit(approvals::run_hook_client());
+    }
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -662,6 +771,22 @@ fn main() {
                 eprintln!("claude-deck: status socket unavailable: {e}");
             }
             let sock_ok = sock_error.is_none();
+            let approvals = approvals::Approvals::default();
+            let perm_path = approvals::socket_path(&home);
+            let (h1, h2) = (handle.clone(), handle.clone());
+            let perm_sock = approvals
+                .start(
+                    &perm_path,
+                    move |r| {
+                        let _ = h1.emit("perm-request", r);
+                    },
+                    move |id| {
+                        let _ = h2.emit("perm-gone", id);
+                    },
+                )
+                .map_err(|e| eprintln!("claude-deck: approvals socket unavailable: {e}"))
+                .ok()
+                .map(|()| perm_path);
             // Keep an already-installed hook helper up to date with this app version.
             if hooks::script_path(&home).is_file() {
                 let _ = hooks::install_script(&home);
@@ -676,11 +801,14 @@ fn main() {
                 sock_path,
                 sock_ok,
                 sock_error,
+                perm_sock,
+                approvals,
                 pty: Arc::new(pty::PtyManager::default()),
                 projects: Projects::load(&data_dir),
                 history: HistoryCache::default(),
                 watched,
                 live,
+                summaries: Mutex::default(),
                 _watcher: Mutex::new(watcher),
             });
             let menu = build_menu(&handle)?;
@@ -716,6 +844,11 @@ fn main() {
             live_open,
             live_close,
             external_terminate,
+            approvals_pending,
+            approval_decide,
+            chat_summary,
+            chat_changes,
+            day_recap,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Claude Deck");
@@ -723,8 +856,12 @@ fn main() {
     app.run(|app, event| {
         if let RunEvent::Exit = event {
             if let Some(st) = app.try_state::<AppState>() {
+                st.approvals.release_chat(None);
                 st.pty.kill_all();
                 let _ = std::fs::remove_file(&st.sock_path);
+                if let Some(p) = &st.perm_sock {
+                    let _ = std::fs::remove_file(p);
+                }
             }
         }
     });

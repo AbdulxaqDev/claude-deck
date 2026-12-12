@@ -28,6 +28,10 @@ export interface ChatView {
   active: boolean;
   /** Set for sessions running in another terminal (e.g. "iTerm"). */
   tag?: string;
+  /** What the chat is doing now (from its transcript). */
+  step?: string | null;
+  /** A permission request is waiting in the app. */
+  perm?: boolean;
 }
 
 export type Editing = { kind: "new" } | { kind: "rename"; chatId: string } | null;
@@ -41,9 +45,11 @@ export interface SidebarModel {
   history: SessionInfo[];
   editing: Editing;
   draft: string;
-  hooks: { enabled: boolean; error: string | null } | null;
+  hooks: { enabled: boolean; partial: boolean; error: string | null } | null;
   showHooksPrompt: boolean;
   update: UpdateState;
+  view: "chat" | "inbox" | "today";
+  inboxCount: number;
 }
 
 export interface SidebarActions {
@@ -60,6 +66,8 @@ export interface SidebarActions {
   closeChat(id: string): void;
   openHistory(s: SessionInfo): void;
   openHooks(): void;
+  openInbox(): void;
+  openToday(): void;
   dismissHooksPrompt(): void;
   installUpdate(): void;
   dismissUpdate(): void;
@@ -133,6 +141,21 @@ export class Sidebar {
     btn.onclick = () => this.a.toggleMenu(!m.menuOpen);
     if (m.menuOpen) proj.appendChild(this.projectMenu(m));
 
+    const nav = r.appendChild(h("div", "sb-nav"));
+    const inbox = nav.appendChild(h("div", `sb-item nav${m.view === "inbox" ? " active" : ""}`));
+    inbox.appendChild(h("span", "st nav-ico", "◉"));
+    inbox.appendChild(h("span", "label", "Inbox"));
+    if (m.inboxCount) inbox.appendChild(h("span", "attn", String(m.inboxCount)));
+    inbox.appendChild(h("span", "meta", "⌘I"));
+    inbox.title = "Everything that needs you, across all projects";
+    inbox.onclick = () => this.a.openInbox();
+    const today = nav.appendChild(h("div", `sb-item nav${m.view === "today" ? " active" : ""}`));
+    today.appendChild(h("span", "st nav-ico", "◷"));
+    today.appendChild(h("span", "label", "Today"));
+    today.appendChild(h("span", "meta", "⌘D"));
+    today.title = "What Claude did today, per project";
+    today.onclick = () => this.a.openToday();
+
     const scroll = r.appendChild(h("div", "sb-scroll"));
     if (m.current) {
       // CHATS
@@ -172,7 +195,15 @@ export class Sidebar {
     this.updateBanner(f, m.update);
     if (m.showHooksPrompt && m.hooks && !m.hooks.enabled) {
       const p = f.appendChild(h("div", "sb-prompt"));
-      p.appendChild(h("p", undefined, "Show live status icons (working / needs input / done) for each chat?"));
+      p.appendChild(
+        h(
+          "p",
+          undefined,
+          m.hooks.partial
+            ? "New: approve Claude's permission requests right from Deck. Update the hooks to turn it on?"
+            : "Show live status (working / needs you / done) and approve Claude's permission requests from Deck?",
+        ),
+      );
       const row = p.appendChild(h("div", "row"));
       const en = row.appendChild(h("button", "btn primary", "Enable…"));
       en.onclick = () => this.a.openHooks();
@@ -257,14 +288,17 @@ export class Sidebar {
   private chatRow(m: SidebarModel, c: ChatView, i: number): HTMLElement {
     const row = h(
       "div",
-      `sb-item${c.active ? " active" : ""}${c.unread ? " unread" : ""}${c.exited ? " exited" : ""}`,
+      `sb-item${c.active && m.view === "chat" ? " active" : ""}${c.unread ? " unread" : ""}${c.exited ? " exited" : ""}${c.step ? " two" : ""}`,
     );
-    row.appendChild(statusIcon(c));
+    row.appendChild(c.perm ? h("span", "st st-waiting") : statusIcon(c));
     if (m.editing?.kind === "rename" && m.editing.chatId === c.id) {
       row.appendChild(this.input(m, "Chat name"));
       return row;
     }
-    row.appendChild(h("span", "label", c.name));
+    const text = row.appendChild(h("span", "label"));
+    text.appendChild(h("span", "name", c.name));
+    if (c.perm) text.appendChild(h("span", "step perm-note", "Needs permission"));
+    else if (c.step) text.appendChild(h("span", "step", c.step));
     if (c.tag) {
       row.title = `${c.name}\nRunning in ${c.tag} — read-only live view`;
       row.appendChild(h("span", "tag", c.tag));

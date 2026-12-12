@@ -3,12 +3,14 @@
 #
 # Usage (from the "hooks" section of ~/.claude/settings.json):
 #   claude-deck-hook <state>     state: running | waiting | done | idle | clear | notification
+#   claude-deck-hook permission  PermissionRequest: ask the app; prints its decision
+#                                (nothing = answer in the terminal as usual)
 #   claude-deck-hook [auto]      derive the state from the hook JSON on stdin
 #                                (hook_event_name / notification_type)
 #
 # Inside a Claude Deck chat, CLAUDE_DECK_SOCK and CLAUDE_DECK_CHAT are set and
 # the helper sends "<chat id> <state>" to the app's unix socket. Anywhere else it
-# does nothing. It never prints, never blocks, and always exits 0.
+# does nothing. Apart from "permission" it never prints or blocks; it always exits 0.
 
 [ -n "$CLAUDE_DECK_SOCK" ] && [ -n "$CLAUDE_DECK_CHAT" ] || exit 0
 [ -S "$CLAUDE_DECK_SOCK" ] || exit 0
@@ -18,6 +20,12 @@ field() { # field <json> <key>  -> first string value of "key"
 }
 
 st="${1:-auto}"
+if [ "$st" = permission ]; then
+  ( printf '%s waiting\n' "$CLAUDE_DECK_CHAT" | nc -U -w 1 "$CLAUDE_DECK_SOCK" ) </dev/null >/dev/null 2>&1 &
+  [ -n "$CLAUDE_DECK_APP" ] && [ -x "$CLAUDE_DECK_APP" ] && [ -S "$CLAUDE_DECK_PERM_SOCK" ] || { cat >/dev/null 2>&1; exit 0; }
+  "$CLAUDE_DECK_APP" --deck-permission-hook 2>/dev/null
+  exit 0
+fi
 case "$st" in
   running|waiting|done|idle|clear)
     cat >/dev/null 2>&1 ;;

@@ -29,7 +29,17 @@ pub const EVENTS: &[(&str, Option<&str>, &str)] = &[
     ("Notification", None, "notification"),
     ("Stop", None, "done"),
     ("SessionEnd", None, "clear"),
+    ("PermissionRequest", None, "permission"),
 ];
+
+/// Permission requests wait for the user's decision in the app.
+fn timeout_for(state: &str) -> u32 {
+    if state == "permission" {
+        3600
+    } else {
+        5
+    }
+}
 
 pub fn settings_path(home: &Path) -> PathBuf {
     home.join(".claude").join("settings.json")
@@ -59,7 +69,7 @@ fn group_for(matcher: Option<&str>, state: &str) -> Value {
     }
     g.insert(
         "hooks".into(),
-        json!([{ "type": "command", "command": command_for(state), "timeout": 5 }]),
+        json!([{ "type": "command", "command": command_for(state), "timeout": timeout_for(state) }]),
     );
     Value::Object(g)
 }

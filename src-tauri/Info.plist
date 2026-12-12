@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>Claude Deck runs Claude Code in project folders you open, including folders inside Documents.</string>
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>Claude Deck runs Claude Code in project folders you open, including folders on the Desktop.</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>Claude Deck runs Claude Code in project folders you open, including folders inside Downloads.</string>
+  <key>NSRemovableVolumesUsageDescription</key>
+  <string>Claude Deck runs Claude Code in project folders you open, including folders on external drives.</string>
+  <key>NSNetworkVolumesUsageDescription</key>
+  <string>Claude Deck runs Claude Code in project folders you open, including folders on network drives.</string>
+</dict>
+</plist>
