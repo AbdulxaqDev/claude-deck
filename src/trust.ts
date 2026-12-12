@@ -1,6 +1,8 @@
 // Proof check (did the tests really pass?) and collisions (two chats changing
 // the same file). Verdicts come from Rust; this renders and explains them.
 
+import { clickable, h } from "./dom";
+
 export type Verdict = "idle" | "unchecked" | "failed" | "stale" | "unclear" | "noTests" | "passed";
 
 export interface Check {
@@ -21,13 +23,6 @@ export interface Proof {
 type Tone = "good" | "warn" | "bad";
 
 const KIND = { test: "Tests", build: "Build", types: "Types", lint: "Lint" } as const;
-
-function h<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] {
-  const e = document.createElement(tag);
-  if (cls) e.className = cls;
-  if (text !== undefined) e.textContent = text;
-  return e;
-}
 
 /** Short label for a verdict; null when there is nothing to prove. */
 export function proofLabel(p: Proof): { text: string; tone: Tone } | null {
@@ -50,6 +45,8 @@ export function proofLabel(p: Proof): { text: string; tone: Tone } | null {
       return { text: "Not tested", tone: "warn" };
   }
 }
+
+export const proofTone = (p: Proof): Tone | undefined => proofLabel(p)?.tone;
 
 const EXPLAIN: Record<Verdict, string> = {
   idle: "",
@@ -102,6 +99,32 @@ export function proofCard(p: Proof, prove: (() => void) | null): HTMLElement | n
   return card;
 }
 
+/** How a project's recent chats really ended, for the start page. */
+export function pastCard(items: { key: string; title: string; proof: Proof }[], open: (key: string) => void): HTMLElement | null {
+  const worked = items.filter((i) => i.proof.verdict !== "idle");
+  if (!worked.length) return null;
+  const doubtful = worked.filter((i) => unproven(i.proof)).length;
+  const good = worked.filter((i) => i.proof.verdict === "passed").length;
+  const card = h("div", "past");
+  card.appendChild(
+    h(
+      "div",
+      "past-head",
+      doubtful
+        ? `In ${doubtful} of your last ${worked.length} coding chats, Claude said tests pass but the record doesn't prove it.`
+        : `${good} of your last ${worked.length} coding chats ended with passing tests.`,
+    ),
+  );
+  for (const i of worked) {
+    const row = card.appendChild(h("div", "past-row"));
+    row.appendChild(h("span", "label", i.title));
+    row.appendChild(proofChip(i.proof)!);
+    row.title = EXPLAIN[i.proof.verdict];
+    clickable(row, i.key, () => open(i.key));
+  }
+  return card;
+}
+
 // ---------------------------------------------------------------- collisions
 export interface Toucher {
   id: string;
@@ -112,7 +135,7 @@ export interface Toucher {
 }
 
 export interface Collision {
-  key: string;
+  keys: string[];
   a: Toucher;
   b: Toucher;
   files: string[];
@@ -120,20 +143,31 @@ export interface Collision {
 
 const RECENT = 60 * 60e3;
 
-/** Pairs of open chats that both changed the same file within the last hour. */
-export function findCollisions(chats: Toucher[], now = Date.now()): Collision[] {
+const doneKey = (a: Toucher, b: Toucher, path: string) => [...[a.id, b.id].sort(), path].join("|");
+
+/** Pairs of open chats that both changed the same file within the last hour,
+ *  without the files already dealt with (see `settle`). */
+export function findCollisions(chats: Toucher[], done: Set<string>, now = Date.now()): Collision[] {
   const recent = chats.map((c) => new Map(c.files.filter((f) => f.lastMs && now - f.lastMs < RECENT).map((f) => [f.path, f])));
   const out: Collision[] = [];
   for (let i = 0; i < chats.length; i++) {
     for (let j = i + 1; j < chats.length; j++) {
-      const shared = [...recent[i].values()].filter((f) => recent[j].has(f.path)).map((f) => f.rel ?? f.path);
-      if (shared.length) {
-        shared.sort();
-        out.push({ key: [chats[i].id, chats[j].id, ...shared].join("|"), a: chats[i], b: chats[j], files: shared });
-      }
+      const shared = [...recent[i].values()].filter((f) => recent[j].has(f.path) && !done.has(doneKey(chats[i], chats[j], f.path)));
+      if (!shared.length) continue;
+      out.push({
+        keys: shared.map((f) => doneKey(chats[i], chats[j], f.path)),
+        a: chats[i],
+        b: chats[j],
+        files: shared.map((f) => f.rel ?? f.path).sort(),
+      });
     }
   }
   return out;
+}
+
+/** Don't warn about these files for this pair of chats again. */
+export function settle(c: Collision, done: Set<string>) {
+  for (const k of c.keys) done.add(k);
 }
 
 export function collisionMessage(other: string, files: string[]): string {

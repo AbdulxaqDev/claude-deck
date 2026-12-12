@@ -12,7 +12,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// Transcript lines longer than this are skipped.
@@ -25,6 +25,7 @@ const MAX_ASSISTANT: usize = 6000;
 const MAX_RECAP_ASSISTANT: usize = 600;
 const MAX_DIFF: usize = 300 * 1024;
 const MAX_FILES: usize = 200;
+const MAX_SUBAGENTS: usize = 300;
 const MAX_RECAP_SESSIONS: usize = 50;
 /// Newest transcripts inspected per project for a recap.
 const MAX_RECAP_SCAN: usize = 200;
@@ -41,6 +42,10 @@ pub struct ChatSummary {
     pub last_prompt: Option<String>,
     pub current_step: Option<String>,
     pub last_assistant: Option<String>,
+    /// The last reply ends by asking the user something.
+    pub asks_question: bool,
+    /// The last turn was cut short: "interrupted" by the user, or an "error".
+    pub stopped: Option<&'static str>,
     pub prompts: u32,
     pub tool_calls: u32,
     pub files: Vec<FileTouch>,
@@ -275,6 +280,7 @@ fn rel_to(roots: &[PathBuf], path: &str) -> Option<String> {
 }
 
 /// A file-modifying tool call that did not fail.
+#[derive(Clone)]
 struct FileOp {
     name: String,
     path: String,
@@ -291,6 +297,54 @@ struct Pending {
     input: Value,
     in_window: bool,
     ts: Option<u64>,
+}
+
+/// Transcripts of the chat's subagents: `<session>/subagents/**/*.jsonl`.
+pub fn subagent_transcripts(transcript: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut dirs = vec![(transcript.with_extension("").join("subagents"), 0)];
+    while let Some((dir, depth)) = dirs.pop() {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = e.path();
+            match e.file_type() {
+                Ok(t) if t.is_dir() && depth < 3 => dirs.push((path, depth + 1)),
+                Ok(t) if t.is_file() && path.extension().is_some_and(|x| x == "jsonl") => {
+                    out.push(path);
+                }
+                _ => {}
+            }
+            if out.len() >= MAX_SUBAGENTS {
+                return out;
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Successful file changes in a subagent's transcript.
+fn subagent_ops(path: &Path) -> Vec<FileOp> {
+    type Cached = (u64, std::time::SystemTime, Vec<FileOp>);
+    // Subagent files stop changing once the subagent is done.
+    static CACHE: Mutex<Option<HashMap<PathBuf, Cached>>> = Mutex::new(None);
+    let Ok(md) = std::fs::metadata(path) else {
+        return vec![];
+    };
+    let (len, at) = (md.len(), md.modified().unwrap_or(UNIX_EPOCH));
+    if let Some((l, t, ops)) = CACHE.lock().unwrap().get_or_insert_default().get(path) {
+        if (*l, *t) == (len, at) {
+            return ops.clone();
+        }
+    }
+    let mut ops = Vec::new();
+    let _ = walk_chain(path, None, true, |_, _, _| {}, |op| ops.push(op));
+    let mut cache = CACHE.lock().unwrap();
+    let map = cache.get_or_insert_default();
+    if map.len() > 500 {
+        map.clear();
+    }
+    map.insert(path.to_path_buf(), (len, at, ops.clone()));
+    ops
 }
 
 /// Files a shell command changed, as recorded with its result.
@@ -329,6 +383,17 @@ fn shell_ops(v: &Value, ts: Option<u64>, in_window: bool) -> Vec<FileOp> {
 fn walk(
     transcript: &Path,
     since: Option<u64>,
+    on_record: impl FnMut(&Value, Option<u64>, bool),
+    on_op: impl FnMut(FileOp),
+) -> std::io::Result<()> {
+    walk_chain(transcript, since, false, on_record, on_op)
+}
+
+/// `walk`, optionally including subagent (sidechain) records.
+fn walk_chain(
+    transcript: &Path,
+    since: Option<u64>,
+    sidechain: bool,
     mut on_record: impl FnMut(&Value, Option<u64>, bool),
     mut on_op: impl FnMut(FileOp),
 ) -> std::io::Result<()> {
@@ -353,7 +418,7 @@ fn walk(
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
             return;
         };
-        if !v.is_object() || is_sidechain(&v) {
+        if !v.is_object() || (is_sidechain(&v) && !sidechain) {
             return;
         }
         let ts = str_of(&v, "timestamp").and_then(parse_rfc3339_ms);
@@ -434,6 +499,78 @@ fn prompt_text(v: &Value) -> Option<String> {
     (!texts.is_empty()).then(|| texts.join(" "))
 }
 
+/// Records Claude Code writes when a turn ends without finishing (no Stop hook runs).
+fn stopped_early(v: &Value) -> Option<&'static str> {
+    if v.get("isApiErrorMessage").and_then(Value::as_bool) == Some(true) {
+        return Some("error");
+    }
+    let content = v.pointer("/message/content")?;
+    let text = content
+        .as_str()
+        .or_else(|| content.as_array()?.iter().find_map(|b| str_of(b, "text")))?;
+    (str_of(v, "type") == Some("user") && text.starts_with("[Request interrupted"))
+        .then_some("interrupted")
+}
+
+/// Whether a reply ends by asking something: its last paragraph, or the one
+/// before a closing list or "let me know".
+fn asks_question(text: &str) -> bool {
+    let is_question = |p: &str| {
+        let c: Vec<char> = p.chars().collect();
+        c.iter().enumerate().any(|(i, ch)| {
+            matches!(ch, '？' | '؟')
+                || *ch == '?'
+                    && c.get(i + 1).is_none_or(|n| {
+                        n.is_whitespace()
+                            || matches!(n, '"' | '\'' | '”' | '’' | ')' | '*' | '_' | '`')
+                    })
+        })
+    };
+    let text = text.replace("\r\n", "\n");
+    for p in text.rsplit("\n\n").map(str::trim).filter(|p| !p.is_empty()) {
+        if is_question(p) {
+            return true;
+        }
+        let list = p.lines().all(|l| {
+            l.trim_start()
+                .starts_with(|c: char| c.is_ascii_digit() || "-*•".contains(c))
+        });
+        if !list && !p.to_lowercase().contains("let me know") {
+            return false;
+        }
+    }
+    false
+}
+
+/// Count one file change towards the chat's files.
+fn touch(
+    roots: &[PathBuf],
+    files: &mut Vec<FileTouch>,
+    index: &mut HashMap<PathBuf, usize>,
+    op: &FileOp,
+) {
+    let rel = rel_to(roots, &op.path);
+    // Scratch files written by shell commands elsewhere aren't the chat's work.
+    if !op.in_window || (op.name == SHELL && rel.is_none()) {
+        return;
+    }
+    let i = *index
+        .entry(lexical(Path::new(&op.path)))
+        .or_insert_with(|| {
+            files.push(FileTouch {
+                rel,
+                path: op.path.clone(),
+                edits: 0,
+                created: false,
+                last_ms: None,
+            });
+            files.len() - 1
+        });
+    files[i].edits += 1;
+    files[i].created |= op.created;
+    files[i].last_ms = files[i].last_ms.max(op.ts);
+}
+
 pub fn summarize(transcript: &Path, project: &Path) -> std::io::Result<ChatSummary> {
     summarize_with(transcript, project, None)
 }
@@ -452,6 +589,8 @@ pub fn summarize_with(
         last_prompt: None,
         current_step: None,
         last_assistant: None,
+        asks_question: false,
+        stopped: None,
         prompts: 0,
         tool_calls: 0,
         files: Vec::new(),
@@ -471,6 +610,7 @@ pub fn summarize_with(
                 s.started_ms = Some(s.started_ms.map_or(t, |m| m.min(t)));
                 s.updated_ms = Some(s.updated_ms.map_or(t, |m| m.max(t)));
             }
+            s.stopped = stopped_early(v);
             prover.feed(v, ts, |p| rel_to(&roots, p).is_some());
             if let Some(p) = prompt_text(v) {
                 let line = one_line(&p, MAX_PROMPT);
@@ -488,6 +628,7 @@ pub fn summarize_with(
                 if !text.trim().is_empty() {
                     s.current_step = Some(one_line(text, MAX_STEP));
                     s.last_assistant = Some(clip(text.trim(), MAX_ASSISTANT));
+                    s.asks_question = asks_question(text);
                 }
             }
             for b in content_blocks(v) {
@@ -497,6 +638,7 @@ pub fn summarize_with(
                         if !text.is_empty() {
                             s.current_step = Some(one_line(text, MAX_STEP));
                             s.last_assistant = Some(clip(text, MAX_ASSISTANT));
+                            s.asks_question = asks_question(text);
                         }
                     }
                     Some("tool_use") => {
@@ -521,28 +663,19 @@ pub fn summarize_with(
                 }
             }
         },
-        |op| {
-            let rel = rel_to(&roots, &op.path);
-            // Scratch files written by shell commands elsewhere aren't the chat's work.
-            if !op.in_window || (op.name == SHELL && rel.is_none()) {
-                return;
-            }
-            let key = lexical(Path::new(&op.path));
-            let i = *index.entry(key).or_insert_with(|| {
-                files.push(FileTouch {
-                    rel,
-                    path: op.path.clone(),
-                    edits: 0,
-                    created: false,
-                    last_ms: None,
-                });
-                files.len() - 1
-            });
-            files[i].edits += 1;
-            files[i].created |= op.created;
-            files[i].last_ms = files[i].last_ms.max(op.ts);
-        },
+        |op| touch(&roots, &mut files, &mut index, &op),
     )?;
+    let mut sub_edits = Vec::new();
+    for t in subagent_transcripts(transcript) {
+        for mut op in subagent_ops(&t) {
+            op.in_window = since_ms.is_none_or(|s| op.ts.is_some_and(|t| t >= s));
+            if rel_to(&roots, &op.path).is_some() {
+                sub_edits.push((op.path.clone(), op.ts));
+            }
+            touch(&roots, &mut files, &mut index, &op);
+        }
+    }
+    prover.subagent_edits(&sub_edits);
     s.files = files;
     s.proof = prover.finish(s.last_assistant.as_deref());
     Ok(s)
@@ -554,13 +687,61 @@ struct GitOut {
     truncated: bool,
 }
 
-/// Runs git in `dir` with repo-controlled helpers (fsmonitor, hooks, external
+/// A project folder, with config overrides that switch off filter commands
+/// (`filter.<name>.clean`, …) defined by the repository itself: git would run
+/// them during a diff. Filters from the user's own config (e.g. LFS) still work.
+struct Repo<'a> {
+    dir: &'a Path,
+    overrides: Vec<(String, &'static str)>,
+}
+
+impl<'a> Repo<'a> {
+    /// None if the repository's config can't be read safely.
+    fn open(dir: &'a Path) -> Option<Self> {
+        let mut repo = Repo {
+            dir,
+            overrides: Vec::new(),
+        };
+        let mut keys: HashSet<String> = HashSet::new();
+        for scope in ["--local", "--worktree"] {
+            let o = run_git(
+                &repo,
+                &[
+                    "config",
+                    scope,
+                    "--includes",
+                    "--null",
+                    "--name-only",
+                    "--get-regexp",
+                    "^filter\\.",
+                ],
+            )?;
+            if o.truncated {
+                return None;
+            }
+            for key in String::from_utf8_lossy(&o.out).split('\0') {
+                if let Some((name, _)) = key.rsplit_once('.').filter(|(n, _)| n.contains('.')) {
+                    keys.insert(name.to_string());
+                }
+            }
+        }
+        for name in keys {
+            for var in ["clean", "smudge", "process"] {
+                repo.overrides.push((format!("{name}.{var}"), ""));
+            }
+            repo.overrides.push((format!("{name}.required"), "false"));
+        }
+        Some(repo)
+    }
+}
+
+/// Runs git in the repo with repo-controlled helpers (fsmonitor, hooks, external
 /// diff, pager) disabled, a closed stdin, output capped at `MAX_DIFF` bytes and
 /// a `GIT_TIMEOUT` deadline. None if it could not run or timed out.
-fn run_git(dir: &Path, args: &[&str]) -> Option<GitOut> {
+fn run_git(repo: &Repo, args: &[&str]) -> Option<GitOut> {
     let mut cmd = Command::new("git");
     cmd.arg("-C")
-        .arg(dir)
+        .arg(repo.dir)
         .args([
             "-c",
             "core.fsmonitor=false",
@@ -570,6 +751,8 @@ fn run_git(dir: &Path, args: &[&str]) -> Option<GitOut> {
             "diff.external=",
             "-c",
             "core.pager=cat",
+            "-c",
+            "safe.bareRepository=explicit",
             "--no-pager",
             "--literal-pathspecs",
         ])
@@ -594,6 +777,11 @@ fn run_git(dir: &Path, args: &[&str]) -> Option<GitOut> {
     ] {
         cmd.env_remove(var);
     }
+    for (i, (key, value)) in repo.overrides.iter().enumerate() {
+        cmd.env(format!("GIT_CONFIG_KEY_{i}"), key)
+            .env(format!("GIT_CONFIG_VALUE_{i}"), value);
+    }
+    cmd.env("GIT_CONFIG_COUNT", repo.overrides.len().to_string());
     let mut child = cmd.spawn().ok()?;
     let mut stdout = child.stdout.take()?;
     let (tx, rx) = mpsc::channel();
@@ -675,13 +863,13 @@ fn safe_rel(rel: &str) -> bool {
             .all(|c| matches!(c, Component::Normal(_)))
 }
 
-fn git_file_diff(project: &Path, rel: &str, has_head: bool) -> Option<FileDiff> {
+fn git_file_diff(repo: &Repo, rel: &str, has_head: bool) -> Option<FileDiff> {
     const DIFF: [&str; 4] = ["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
-    let exists = project.join(rel).symlink_metadata().is_ok();
+    let exists = repo.dir.join(rel).symlink_metadata().is_ok();
     let tracked =
-        has_head && run_git(project, &["ls-files", "--error-unmatch", "--", rel])?.code == Some(0);
+        has_head && run_git(repo, &["ls-files", "--error-unmatch", "--", rel])?.code == Some(0);
     let (status, out) = if tracked {
-        let o = run_git(project, &[&DIFF[..], &["HEAD", "--", rel]].concat())?;
+        let o = run_git(repo, &[&DIFF[..], &["HEAD", "--", rel]].concat())?;
         if o.code != Some(0) {
             return None;
         }
@@ -698,7 +886,7 @@ fn git_file_diff(project: &Path, rel: &str, has_head: bool) -> Option<FileDiff> 
         (status, o)
     } else if exists {
         let o = run_git(
-            project,
+            repo,
             &[&DIFF[..], &["--no-index", "--", "/dev/null", rel]].concat(),
         )?;
         if !matches!(o.code, Some(0 | 1)) {
@@ -815,29 +1003,39 @@ impl Recon {
 
 /// Reconstructed diffs for `wanted` (normalized absolute paths) from the transcript.
 fn transcript_recon(transcript: &Path, wanted: &HashSet<PathBuf>) -> HashMap<PathBuf, Recon> {
+    let mut ops: Vec<FileOp> = Vec::new();
+    let mut keep = |op: FileOp| {
+        if wanted.contains(&lexical(Path::new(&op.path))) {
+            ops.push(op);
+        }
+    };
+    let _ = walk(transcript, None, |_, _, _| {}, &mut keep);
+    let subs = subagent_transcripts(transcript);
+    subs.iter().flat_map(|t| subagent_ops(t)).for_each(keep);
+    if !subs.is_empty() {
+        ops.sort_by_key(|op| op.ts);
+    }
     let mut out: HashMap<PathBuf, Recon> = HashMap::new();
-    let _ = walk(
-        transcript,
-        None,
-        |_, _, _| {},
-        |op| {
-            let key = lexical(Path::new(&op.path));
-            if wanted.contains(&key) {
-                out.entry(key).or_default().add(&op);
-            }
-        },
-    );
+    for op in ops {
+        out.entry(lexical(Path::new(&op.path)))
+            .or_default()
+            .add(&op);
+    }
     out
 }
 
 /// Diffs for the files a chat touched: from git when `project` is a work tree,
 /// otherwise reconstructed from the transcript's Edit/Write calls.
 pub fn changes(project: &Path, files: &[FileTouch], transcript: &Path) -> Changes {
-    let git = run_git(project, &["rev-parse", "--is-inside-work-tree"])
-        .is_some_and(|o| o.code == Some(0) && o.out.trim_ascii() == b"true");
-    let has_head = git
-        && run_git(project, &["rev-parse", "--verify", "-q", "HEAD^{commit}"])
-            .is_some_and(|o| o.code == Some(0));
+    let repo = Repo::open(project).filter(|r| {
+        run_git(r, &["rev-parse", "--is-inside-work-tree"])
+            .is_some_and(|o| o.code == Some(0) && o.out.trim_ascii() == b"true")
+    });
+    let git = repo.is_some();
+    let has_head = repo.as_ref().is_some_and(|r| {
+        run_git(r, &["rev-parse", "--verify", "-q", "HEAD^{commit}"])
+            .is_some_and(|o| o.code == Some(0))
+    });
     let files = &files[..files.len().min(MAX_FILES)];
     let mut out: Vec<Option<FileDiff>> = Vec::with_capacity(files.len());
     let mut fallback: Vec<usize> = Vec::new();
@@ -854,11 +1052,7 @@ pub fn changes(project: &Path, files: &[FileTouch], transcript: &Path) -> Change
             }));
             continue;
         };
-        let d = if git {
-            git_file_diff(project, rel, has_head)
-        } else {
-            None
-        };
+        let d = repo.as_ref().and_then(|r| git_file_diff(r, rel, has_head));
         if d.is_none() {
             fallback.push(i);
         }
@@ -1508,6 +1702,123 @@ mod tests {
             MAX_RECAP_ASSISTANT + 1
         );
         assert!(recap(root.path(), &projects, u64::MAX, |_| None).is_empty());
+    }
+
+    #[test]
+    fn subagent_edits_count_and_outdate_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("a.ts").display().to_string();
+        let t = root.join("s.jsonl");
+        write_lines(
+            &t,
+            &[
+                tool("1", "Bash", json!({"command":"npm test"}), T0),
+                result("1", false, None, T0),
+            ],
+        );
+        let verdict = || summarize(&t, &root).unwrap().proof.verdict;
+        assert_eq!(verdict(), crate::proof::Verdict::Passed);
+        let subs = root.join("s/subagents/workflows");
+        std::fs::create_dir_all(&subs).unwrap();
+        let edit = |ts: &str| {
+            let mut v: Value = serde_json::from_str(&tool(
+                "9",
+                "Edit",
+                json!({"file_path":file,"old_string":"a","new_string":"bb"}),
+                ts,
+            ))
+            .unwrap();
+            v["isSidechain"] = json!(true);
+            vec![v.to_string(), result("9", false, None, ts)]
+        };
+        write_lines(
+            &subs.join("agent-1.jsonl"),
+            &edit("2026-02-01T00:00:00.000Z"),
+        );
+        assert_eq!(verdict(), crate::proof::Verdict::Passed);
+        write_lines(&subs.join("agent-2.jsonl"), &edit(T1));
+        let s = summarize(&t, &root).unwrap();
+        assert_eq!(s.proof.verdict, crate::proof::Verdict::Stale);
+        assert_eq!(s.files[0].edits, 2);
+        assert_eq!(changes(&root, &s.files, &t).files[0].additions, 2);
+    }
+
+    /// A repository's own filter commands must not run when showing a diff.
+    #[test]
+    fn repo_filters_never_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let git = |args: &[&str]| {
+            Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        if !git(&["init", "-q"]) {
+            return;
+        }
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        std::fs::write(root.join(".gitattributes"), "*.txt filter=x.y\n").unwrap();
+        assert!(git(&["add", "."]) && git(&["commit", "-qm", "x"]));
+        let owned = root.join("owned");
+        let cmd = format!("touch '{}'; cat", owned.display());
+        assert!(git(&["config", "filter.x.y.clean", &cmd]));
+        assert!(git(&["config", "filter.x.y.required", "true"]));
+        std::fs::write(root.join("a.txt"), "two\n").unwrap();
+        std::fs::write(root.join("new.txt"), "new\n").unwrap();
+        let touched = |rel: &str| FileTouch {
+            path: root.join(rel).display().to_string(),
+            rel: Some(rel.into()),
+            edits: 1,
+            created: false,
+            last_ms: None,
+        };
+        let c = changes(
+            &root,
+            &[touched("a.txt"), touched("new.txt")],
+            &root.join("none"),
+        );
+        assert!(c.git);
+        assert_eq!((c.files[0].additions, c.files[0].deletions), (1, 1));
+        assert_eq!(c.files[1].additions, 1);
+        assert!(!owned.exists(), "the repository's filter ran");
+    }
+
+    #[test]
+    fn notices_turns_that_were_cut_short() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = dir.path().join("t.jsonl");
+        let note = json!([{"type":"text","text":"[Request interrupted by user for tool use]"}]);
+        let stop = json!({"type":"user","timestamp":T0,"message":{"role":"user","content":note}});
+        let mut lines = vec![user("go", T0), stop.to_string()];
+        let stopped = |lines: &[String]| {
+            write_lines(&t, lines);
+            summarize(&t, dir.path()).unwrap().stopped
+        };
+        assert_eq!(stopped(&lines[..1]), None);
+        assert_eq!(stopped(&lines), Some("interrupted"));
+        lines.push(user("continue", T1));
+        assert_eq!(stopped(&lines), None);
+        let mut err: Value =
+            serde_json::from_str(&assistant(json!([{"type":"text","text":"API Error"}]), T1))
+                .unwrap();
+        err["isApiErrorMessage"] = json!(true);
+        lines.push(err.to_string());
+        assert_eq!(stopped(&lines), Some("error"));
+    }
+
+    #[test]
+    fn detects_questions_in_the_last_paragraph() {
+        assert!(asks_question("Done.\n\nShould I commit? (yes/no)"));
+        assert!(asks_question("Pick one, ok?\n1. A\n2. B"));
+        assert!(asks_question("Should I proceed?\n\n1. Yes\n\n2. No"));
+        assert!(asks_question("A or B?\n\nLet me know and I'll continue."));
+        assert!(!asks_question("Why did it fail? A race.\n\nFixed now."));
+        assert!(!asks_question("See https://x.dev/a?b=1 and `a?.b`."));
     }
 
     #[test]

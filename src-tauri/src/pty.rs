@@ -144,6 +144,33 @@ impl Launch {
     }
 }
 
+const NOT_CLAUDE: &str = "Claude isn't running in this chat, so nothing was sent.";
+
+/// Text without control characters, except newlines and tabs.
+fn printable(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect()
+}
+
+fn descends_from(mut pid: i32, root: i32) -> bool {
+    for _ in 0..16 {
+        if pid == root {
+            return true;
+        }
+        if pid <= 1 {
+            return false;
+        }
+        match crate::external::proc_info(pid) {
+            Some(p) => pid = p.ppid,
+            None => return false,
+        }
+    }
+    false
+}
+
 struct Session {
     gen: u64,
     pid: Option<i32>,
@@ -326,6 +353,45 @@ impl PtyManager {
             .map_err(|_| "chat input closed".to_string())
     }
 
+    /// True if a live Claude Code process owns this chat's terminal. After
+    /// `claude` exits the chat is a login shell, where pasted text would run.
+    fn claude_in_front(&self, chat_id: &str) -> bool {
+        let (fg, root) = {
+            let map = self.sessions.lock().unwrap();
+            let Some(s) = map.get(chat_id) else {
+                return false;
+            };
+            match (s.master.process_group_leader(), s.pid) {
+                (Some(fg), Some(root)) => (fg, root),
+                _ => return false,
+            }
+        };
+        crate::external::claude_processes()
+            .iter()
+            .filter(|p| p.pgid == fg)
+            .any(|p| p.pid == root || descends_from(p.ppid, root))
+    }
+
+    /// Type text into Claude's prompt without submitting it. Control characters
+    /// are dropped, so it can't leave the bracketed paste.
+    pub fn paste_to_claude(&self, chat_id: &str, text: &str) -> Result<(), String> {
+        if !self.claude_in_front(chat_id) {
+            return Err(NOT_CLAUDE.into());
+        }
+        self.write(
+            chat_id,
+            format!("\x1b[200~{}\x1b[201~", printable(text)).as_bytes(),
+        )
+    }
+
+    /// Press Enter in Claude's prompt.
+    pub fn submit_to_claude(&self, chat_id: &str) -> Result<(), String> {
+        if !self.claude_in_front(chat_id) {
+            return Err(NOT_CLAUDE.into());
+        }
+        self.write(chat_id, b"\r")
+    }
+
     pub fn resize(&self, chat_id: &str, cols: u16, rows: u16) -> Result<(), String> {
         let map = self.sessions.lock().unwrap();
         let s = map.get(chat_id).ok_or("no such chat")?;
@@ -480,6 +546,126 @@ mod tests {
         assert!(!reaped.load(Ordering::SeqCst));
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(reaped.load(Ordering::SeqCst));
+    }
+
+    /// Text for Claude must never reach a plain shell.
+    #[test]
+    fn programmatic_input_is_refused_without_claude() {
+        let mgr = Arc::new(PtyManager::default());
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.cwd(dir.path());
+        mgr.spawn("c", cmd, 80, 24, |_| {}, |_| {}).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(mgr.paste_to_claude("c", "touch owned").is_err());
+        assert!(mgr.submit_to_claude("c").is_err());
+        assert!(mgr.paste_to_claude("missing", "x").is_err());
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!dir.path().join("owned").exists());
+        mgr.kill("c");
+    }
+
+    /// Not a test: run as `claude` by the next one.
+    #[test]
+    #[ignore]
+    fn fake_claude() {
+        let mut s = String::new();
+        std::io::stdin().read_to_string(&mut s).unwrap();
+        std::fs::write("got", s).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn programmatic_input_reaches_claude_and_stops_when_it_exits() {
+        // This test binary, named `claude`, reads its input; then a shell takes over.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::copy(std::env::current_exe().unwrap(), dir.path().join("claude")).unwrap();
+        let mgr = Arc::new(PtyManager::default());
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "./claude --exact pty::tests::fake_claude --ignored; exec /bin/sh",
+        ]);
+        cmd.cwd(dir.path());
+        mgr.spawn("c", cmd, 80, 24, |_| {}, |_| {}).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !mgr.claude_in_front("c") && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        mgr.paste_to_claude("c", "hi\x1b[201~ there").unwrap();
+        mgr.submit_to_claude("c").unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        mgr.write("c", b"\x04").unwrap(); // end of input: the fake exits
+        while mgr.claude_in_front("c") && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let got = std::fs::read_to_string(dir.path().join("got")).unwrap();
+        assert!(got.contains("hi[201~ there"), "{got:?}");
+        assert!(mgr.paste_to_claude("c", "touch owned").is_err());
+        mgr.kill("c");
+    }
+
+    /// End to end with the installed Claude Code (uses a little of your plan):
+    /// `DECK_TEST_DIR=<trusted folder> cargo test real_claude -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn real_claude_gets_text_but_the_shell_after_it_does_not() {
+        let cwd = std::path::PathBuf::from(
+            std::env::var("DECK_TEST_DIR")
+                .expect("set DECK_TEST_DIR to a folder Claude Code trusts"),
+        );
+        let id = "d0d0d0d0-0000-4000-8000-00000000".to_string()
+            + &format!("{:04x}", std::process::id() & 0xffff);
+        let args = [format!("--session-id={id}"), "--model=haiku".to_string()];
+        let cmd = build_command(&SpawnOpts {
+            cwd: &cwd,
+            claude_args: &args,
+            env: &[],
+        });
+        let mgr = Arc::new(PtyManager::default());
+        let seen = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sink = seen.clone();
+        mgr.spawn(
+            "c",
+            cmd,
+            120,
+            40,
+            move |b| sink.lock().unwrap().extend(b),
+            |_| {},
+        )
+        .unwrap();
+        let wait = |what: &str, secs: u64, done: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(secs);
+            while !done() {
+                assert!(Instant::now() < end, "timed out: {what}");
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            println!("ok: {what}");
+        };
+        wait("claude is in front", 20, &|| mgr.claude_in_front("c"));
+        std::thread::sleep(Duration::from_secs(5));
+        mgr.paste_to_claude(
+            "c",
+            "Reply with only the word DECK followed by the word WORKS,\njoined by an underscore.",
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        mgr.submit_to_claude("c").unwrap();
+        wait("claude answered", 60, &|| {
+            String::from_utf8_lossy(&seen.lock().unwrap()).contains("DECK_WORKS")
+        });
+        std::thread::sleep(Duration::from_secs(2));
+        mgr.write("c", b"/exit").unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        mgr.write("c", b"\r").unwrap();
+        wait("claude exited", 20, &|| !mgr.claude_in_front("c"));
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(mgr.write("c", b"").is_ok(), "the shell is still there");
+        assert!(mgr.paste_to_claude("c", "echo owned").is_err());
+        assert!(mgr.submit_to_claude("c").is_err());
+        println!("ok: text is refused once the chat is a plain shell");
+        mgr.kill("c");
+        std::thread::sleep(Duration::from_millis(2500));
     }
 
     #[test]

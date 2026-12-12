@@ -8,6 +8,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_RECENT: usize = 20;
 const MAX_CHAT_NAMES: usize = 2000;
+const MAX_OPEN_CHATS: usize = 50;
+const MAX_QUEUE: usize = 20;
+const MAX_TASK: usize = 4000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -17,6 +20,21 @@ pub struct RecentProject {
     pub last_opened: u64,
 }
 
+/// A chat that was open, to reopen it after a restart.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OpenChat {
+    pub project: String,
+    pub session_id: String,
+    pub name: String,
+    /// The selected chat of its project.
+    pub active: bool,
+    /// Tasks lined up for this chat.
+    pub queue: Vec<String>,
+    /// Only continue the queue when the proof check passes.
+    pub gate: bool,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Store {
@@ -24,6 +42,7 @@ pub struct Store {
     /// session id -> user-chosen chat name (used for history titles).
     pub chat_names: HashMap<String, String>,
     pub hooks_prompt_dismissed: bool,
+    pub open_chats: Vec<OpenChat>,
 }
 
 pub struct Projects {
@@ -124,6 +143,30 @@ impl Projects {
         self.save(&s);
     }
 
+    pub fn open_chats(&self) -> Vec<OpenChat> {
+        self.store.lock().unwrap().open_chats.clone()
+    }
+
+    /// Remember the open chats of known projects (bounded, valid ids only).
+    pub fn set_open_chats(&self, mut chats: Vec<OpenChat>) {
+        let mut s = self.store.lock().unwrap();
+        chats.retain(|c| {
+            crate::validate::is_uuid(&c.session_id) && s.recent.iter().any(|p| p.path == c.project)
+        });
+        chats.truncate(MAX_OPEN_CHATS);
+        for c in &mut chats {
+            c.name = c.name.chars().take(200).collect();
+            c.queue.truncate(MAX_QUEUE);
+            for t in &mut c.queue {
+                *t = t.chars().take(MAX_TASK).collect();
+            }
+        }
+        if s.open_chats != chats {
+            s.open_chats = chats;
+            self.save(&s);
+        }
+    }
+
     pub fn hooks_prompt_dismissed(&self) -> bool {
         self.store.lock().unwrap().hooks_prompt_dismissed
     }
@@ -184,5 +227,30 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn open_chats_are_validated_and_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Projects::load(dir.path());
+        p.touch("/p/a");
+        let chat = |project: &str, id: &str| OpenChat {
+            project: project.into(),
+            session_id: id.into(),
+            name: "x".into(),
+            queue: vec!["t".repeat(MAX_TASK + 5); MAX_QUEUE + 3],
+            ..Default::default()
+        };
+        let id = "123e4567-e89b-12d3-a456-426614174000";
+        p.set_open_chats(vec![
+            chat("/p/a", id),
+            chat("/p/a", "--bad"),
+            chat("/p/other", id),
+        ]);
+        let got = Projects::load(dir.path()).open_chats();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].session_id, id);
+        assert_eq!(got[0].queue.len(), MAX_QUEUE);
+        assert_eq!(got[0].queue[0].len(), MAX_TASK);
     }
 }

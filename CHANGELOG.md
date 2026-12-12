@@ -4,22 +4,49 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [0.3.0] - 2026-12-12
+## [0.4.0] - 2026-12-12
+
+Includes everything from 0.3.0, which was tagged but never released. **Please update:** it
+fixes two security problems in 0.2.0.
+
+### Security
+- Text sent from Deck (replies, review comments, hand-offs) could reach a plain shell if
+  `claude` had exited in that chat, and run there as commands. Deck now types only while a
+  `claude` process owns the terminal.
+- Sending could press Enter on an open permission or folder-trust menu. Deck now sends only
+  when Claude is finished, and checks again right before Enter. Messages to a busy chat
+  wait until it finishes.
+- Permission requests always show the full command. Invisible and text-reordering
+  characters are made visible, "Always allow" appears only if every rule can be shown, and
+  requests too long to show can't be allowed from Deck.
+- A click can no longer approve the next request by accident when the list changes.
+- Opening Review no longer runs filter commands defined by the repository's git config.
 
 ### Added
-- **Proof check**: shows which tests, builds, type checks and linters a chat really ran,
-  whether they passed, and whether code changed afterwards. Warns when Claude says tests
-  pass but the record doesn't prove it, with "Ask Claude to prove it".
+- **Proof check**: which tests, builds, type checks and linters a chat (and its subagents)
+  really ran, whether they passed, and whether code changed afterwards. Warns when Claude
+  says tests pass but the record doesn't prove it, with "Ask Claude to prove it".
+- **Up next**: line up tasks for a chat. The next one is sent only when Claude has finished
+  and the proof check passes (optional).
+- **How your last chats ended** on a project's start page.
 - **Collision warning** when two open chats changed the same file in the last hour, with
   "Tell both chats".
+- Open chats come back after a restart, paused until you click them.
 - Screenshots and a demo in the README (invented data).
 
+### Changed
+- **License:** Claude Deck is now GPL-3.0. Versions up to 0.2.0 stay under MIT.
+- Clearer text colors, plain-language permission requests, keyboard and VoiceOver access to
+  the sidebar, and Review covers the chat instead of squeezing it in small windows.
+- The Inbox says when it can't see what needs you (live status off).
+- The big "New chat" button starts a chat right away.
+- The app bundle now has a valid (ad-hoc) signature.
+
 ### Fixed
-- Files changed by shell commands (`sed`, scripts, formatters) now appear in Review, Today
-  and the file counts. Before, only Claude's edit tools were counted.
-- Replies, review comments and hand-offs are no longer sent to a chat that is showing a
-  permission prompt or question in its terminal, where Enter could have picked an option.
-  The text you wrote is kept.
+- Files changed by shell commands and by subagents now appear in Review, Today and the file
+  counts.
+- A chat no longer keeps showing the spinner after you interrupt Claude or a request fails.
+- Reports, scroll position and unfinished comments no longer reset while Claude works.
 
 ## [0.2.0] - 2026-12-12
 

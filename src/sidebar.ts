@@ -2,6 +2,7 @@
 // Rebuilt from a plain model on every change (lists are small). All user text
 // goes through textContent — never innerHTML.
 
+import { clickable, h, keepFocus } from "./dom";
 import type { UpdateState } from "./updater";
 
 export type ChatStatus = "running" | "waiting" | "done" | "idle" | null;
@@ -30,6 +31,8 @@ export interface ChatView {
   tag?: string;
   /** What the chat is doing now (from its transcript). */
   step?: string | null;
+  /** How the proof check went, for finished chats. */
+  tone?: "good" | "warn" | "bad";
   /** A permission request is waiting in the app. */
   perm?: boolean;
   /** Another open chat changed the same file. */
@@ -75,17 +78,6 @@ export interface SidebarActions {
   dismissUpdate(): void;
 }
 
-function h<K extends keyof HTMLElementTagNameMap>(
-  tag: K,
-  cls?: string,
-  text?: string,
-): HTMLElementTagNameMap[K] {
-  const e = document.createElement(tag);
-  if (cls) e.className = cls;
-  if (text !== undefined) e.textContent = text;
-  return e;
-}
-
 export function relTime(ms: number): string {
   const s = Math.max(0, (Date.now() - ms) / 1000);
   if (s < 60) return "now";
@@ -95,9 +87,9 @@ export function relTime(ms: number): string {
   return new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 
-export function statusIcon(c: { status: ChatStatus; unread: boolean; exited: boolean }): HTMLElement {
+export function statusIcon(c: { status: ChatStatus; unread: boolean; exited: boolean; tone?: "good" | "warn" | "bad" }): HTMLElement {
   const st = c.exited ? "exited" : (c.status ?? "none");
-  const el = h("span", `st st-${st}${c.unread && st === "done" ? " unread" : ""}`);
+  const el = h("span", `st st-${st}${c.unread && st === "done" ? " unread" : ""}${st === "done" && c.tone ? ` tone-${c.tone}` : ""}`);
   el.title = {
     running: "Working…",
     waiting: "Needs your input",
@@ -125,6 +117,10 @@ export class Sidebar {
   private menuOpen = false;
 
   render(m: SidebarModel) {
+    keepFocus(this.root, () => this.draw(m));
+  }
+
+  private draw(m: SidebarModel) {
     this.menuOpen = m.menuOpen;
     const r = this.root;
     r.replaceChildren();
@@ -150,13 +146,13 @@ export class Sidebar {
     if (m.inboxCount) inbox.appendChild(h("span", "attn", String(m.inboxCount)));
     inbox.appendChild(h("span", "meta", "⌘I"));
     inbox.title = "Everything that needs you, across all projects";
-    inbox.onclick = () => this.a.openInbox();
+    clickable(inbox, "inbox", () => this.a.openInbox());
     const today = nav.appendChild(h("div", `sb-item nav${m.view === "today" ? " active" : ""}`));
     today.appendChild(h("span", "st nav-ico", "◷"));
     today.appendChild(h("span", "label", "Today"));
     today.appendChild(h("span", "meta", "⌘D"));
     today.title = "What Claude did today, per project";
-    today.onclick = () => this.a.openToday();
+    clickable(today, "today", () => this.a.openToday());
 
     const scroll = r.appendChild(h("div", "sb-scroll"));
     if (m.current) {
@@ -170,13 +166,13 @@ export class Sidebar {
       if (m.editing?.kind === "new") {
         const row = scroll.appendChild(h("div", "sb-item"));
         row.appendChild(h("span", "st st-none"));
-        row.appendChild(this.input(m, "Chat name"));
+        row.appendChild(this.input(m, "Name (optional), then Enter"));
       } else {
         const add = scroll.appendChild(h("div", "sb-item sb-new"));
         add.appendChild(h("span", "st", "+"));
         add.appendChild(h("span", "label", "New chat"));
         add.appendChild(h("span", "meta", "⌘T"));
-        add.onclick = () => this.a.startNewChat();
+        clickable(add, "new", () => this.a.startNewChat());
       }
 
       // HISTORY
@@ -188,7 +184,7 @@ export class Sidebar {
         row.title = `${s.title}\nResume session ${s.sessionId}`;
         row.appendChild(h("span", "label", s.title));
         row.appendChild(h("span", "meta", relTime(s.mtimeMs)));
-        row.onclick = () => this.a.openHistory(s);
+        clickable(row, `h:${s.sessionId}`, () => this.a.openHistory(s));
       }
     }
 
@@ -216,7 +212,7 @@ export class Sidebar {
     const state = !m.hooks ? "off" : m.hooks.error ? "err" : m.hooks.enabled ? "on" : "off";
     row.appendChild(h("span", `dot ${state}`));
     row.appendChild(
-      h("span", "grow", state === "on" ? "Status icons on" : state === "err" ? "Status icons: problem" : "Status icons off"),
+      h("span", "grow", state === "on" ? "Live status on" : state === "err" ? "Live status: problem" : "Live status off"),
     );
     if (m.hooks?.error) row.title = m.hooks.error;
     const set = row.appendChild(h("button", "link", "Setup"));
@@ -271,7 +267,7 @@ export class Sidebar {
       g.appendChild(h("div", "title", p.name));
       g.appendChild(h("div", "sub", p.path));
       it.title = p.path;
-      it.onclick = () => this.a.selectProject(p.path);
+      clickable(it, `p:${p.path}`, () => this.a.selectProject(p.path));
       const x = it.appendChild(h("button", "x", "×"));
       x.title = "Remove from recent projects";
       x.onclick = (e) => {
@@ -283,7 +279,7 @@ export class Sidebar {
     const open = menu.appendChild(h("div", "sb-menu-item"));
     open.appendChild(h("span", "grow", "Open project…"));
     open.appendChild(h("span", "kbd", "⌘O"));
-    open.onclick = () => this.a.openProject();
+    clickable(open, "open", () => this.a.openProject());
     return menu;
   }
 
@@ -297,27 +293,29 @@ export class Sidebar {
       row.appendChild(this.input(m, "Chat name"));
       return row;
     }
+    const tip = [c.name, c.step, i < 9 ? `⌘${i + 1}` : ""].filter(Boolean).join("\n");
+    row.title = `${tip}\nDouble-click to rename`;
     const text = row.appendChild(h("span", "label"));
     text.appendChild(h("span", "name", c.name));
     if (c.perm) text.appendChild(h("span", "step perm-note", "Needs permission"));
     else if (c.step) text.appendChild(h("span", "step", c.step));
     if (c.collision) row.appendChild(h("span", "warn-ico", "⚠")).title = c.collision;
     if (c.tag) {
-      row.title = `${c.name}\nRunning in ${c.tag} — read-only live view`;
+      row.title = `${tip}\nRunning in ${c.tag} — read-only live view`;
       row.appendChild(h("span", "tag", c.tag));
     }
-    if (i < 9) row.appendChild(h("span", "num", String(i + 1))).title = `⌘${i + 1}`;
     if (c.tag) {
-      row.onclick = () => this.a.selectChat(c.id);
+      clickable(row, c.id, () => this.a.selectChat(c.id));
       return row;
     }
     const x = row.appendChild(h("button", "close", "×"));
     x.title = "Close chat (⌘W)";
+    x.setAttribute("aria-label", `Close ${c.name}`);
     x.onclick = (e) => {
       e.stopPropagation();
       this.a.closeChat(c.id);
     };
-    row.onclick = () => this.a.selectChat(c.id);
+    clickable(row, c.id, () => this.a.selectChat(c.id));
     row.ondblclick = (e) => {
       e.preventDefault();
       this.a.startRename(c.id);
@@ -347,8 +345,8 @@ export class Sidebar {
     inp.onblur = () => {
       if (done || !inp.isConnected) return;
       done = true;
-      // Rename commits on blur (like Finder); a new-chat prompt is cancelled.
-      if (m.editing?.kind === "rename") this.a.commitEdit();
+      // Commits on blur (like Finder); a new chat without a name is cancelled.
+      if (m.editing?.kind === "rename" || inp.value.trim()) this.a.commitEdit();
       else this.a.cancelEdit();
     };
     requestAnimationFrame(() => {

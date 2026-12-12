@@ -23,3 +23,9 @@ and steps to reproduce.
   installed app with its own project list. Running it again closes the previous dev app.
 
 Push when `npm run check` passes. Release builds come only from GitHub Actions, on a tag.
+
+## License of contributions
+
+Claude Deck is licensed under GPL-3.0. By opening a pull request you agree that your
+contribution is released under GPL-3.0, and that the project owner may also offer it under
+other license terms.

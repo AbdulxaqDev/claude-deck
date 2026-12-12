@@ -27,7 +27,7 @@ if [ "$st" = permission ]; then
   exit 0
 fi
 case "$st" in
-  running|waiting|done|idle|clear)
+  running|waiting|done|rest|idle|clear)
     cat >/dev/null 2>&1 ;;
   notification|auto)
     payload=$(cat 2>/dev/null)
@@ -43,7 +43,7 @@ case "$st" in
     fi
     if [ "$st" = notification ]; then
       case "$(field "$payload" notification_type)" in
-        idle_prompt) st=done ;;
+        idle_prompt) st=rest ;; # waiting for input, but maybe interrupted
         permission_prompt|elicitation_dialog|"") st=waiting ;;
         *) exit 0 ;;
       esac

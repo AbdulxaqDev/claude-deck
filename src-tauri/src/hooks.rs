@@ -608,7 +608,7 @@ mod tests {
             r#"{"hook_event_name":"Notification","notification_type":"idle_prompt"}"#,
             true,
         );
-        assert_eq!(recv(), "done");
+        assert_eq!(recv(), "rest");
         run(None, r#"{"session_id":"x","hook_event_name":"Stop"}"#, true);
         assert_eq!(recv(), "done");
         // Outside Claude Deck: silent no-op.

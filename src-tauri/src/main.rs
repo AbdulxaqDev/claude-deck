@@ -362,6 +362,22 @@ fn chat_names(st: State<AppState>) -> HashMap<String, String> {
     st.projects.chat_names()
 }
 
+/// Chats to reopen after a restart (those with a saved conversation or queued tasks).
+#[tauri::command]
+fn open_chats(st: State<AppState>) -> Vec<projects::OpenChat> {
+    let mut v = st.projects.open_chats();
+    v.retain(|c| {
+        !c.queue.is_empty()
+            || history::session_exists(&st.claude_projects, &c.project, &c.session_id)
+    });
+    v
+}
+
+#[tauri::command]
+fn set_open_chats(st: State<AppState>, chats: Vec<projects::OpenChat>) {
+    st.projects.set_open_chats(chats);
+}
+
 #[tauri::command]
 fn set_chat_name(st: State<AppState>, session_id: String, name: String) -> Result<(), String> {
     validate::require_uuid(&session_id)?;
@@ -437,6 +453,26 @@ fn pty_write(
     st.pty.write(&chat_id, data.as_bytes())
 }
 
+/// Type text into Claude's prompt (refused unless Claude is running there).
+#[tauri::command]
+async fn claude_paste(app: AppHandle, chat_id: String, text: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AppState>().pty.paste_to_claude(&chat_id, &text)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Press Enter in Claude's prompt.
+#[tauri::command]
+async fn claude_submit(app: AppHandle, chat_id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AppState>().pty.submit_to_claude(&chat_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 fn pty_resize(st: State<AppState>, chat_id: String, cols: u16, rows: u16) -> Result<(), String> {
     st.pty.resize(&chat_id, cols, rows)
@@ -472,7 +508,14 @@ fn cached_summary(
     path: &Path,
 ) -> Result<insight::ChatSummary, String> {
     let md = std::fs::metadata(path).map_err(|e| format!("no transcript yet: {e}"))?;
-    let key = (md.len(), md.modified().unwrap_or(std::time::UNIX_EPOCH));
+    let mut key = (md.len(), md.modified().unwrap_or(std::time::UNIX_EPOCH));
+    for m in insight::subagent_transcripts(path)
+        .iter()
+        .filter_map(|p| p.metadata().ok())
+    {
+        key.0 += m.len();
+        key.1 = key.1.max(m.modified().unwrap_or(std::time::UNIX_EPOCH));
+    }
     if let Some((len, mt, s)) = st.summaries.lock().unwrap().get(path) {
         if (*len, *mt) == key {
             return Ok(s.clone());
@@ -840,9 +883,13 @@ fn main() {
             project_pick,
             project_remove,
             chat_names,
+            open_chats,
+            set_open_chats,
             set_chat_name,
             pty_spawn,
             pty_write,
+            claude_paste,
+            claude_submit,
             pty_resize,
             pty_kill,
             pty_kill_all,

@@ -1,9 +1,11 @@
 // Review panel: what a chat is doing and what it changed. Diffs are read-only;
 // clicking a line adds a review comment that can be sent back to the chat.
+import { clickable, h, keepFocus, remembered } from "./dom";
 import { invoke } from "@tauri-apps/api/core";
 import { renderMarkdown } from "./liveview";
 import { relTime } from "./sidebar";
 import { proofCard, PROVE_REQUEST, type Proof } from "./trust";
+import { queueCard, type QueueActions, type QueueView } from "./queue";
 import { highlightLine, langFor, parseDiff, type DiffLine } from "./diff";
 
 export interface FileTouch {
@@ -19,6 +21,9 @@ export interface ChatSummary {
   lastPrompt: string | null;
   currentStep: string | null;
   lastAssistant: string | null;
+  asksQuestion: boolean;
+  /** The last turn was cut short. */
+  stopped: "interrupted" | "error" | null;
   prompts: number;
   toolCalls: number;
   files: FileTouch[];
@@ -58,6 +63,8 @@ export interface ReviewActions {
   /** Resolves to false if the text was not sent. */
   send(chatKey: string, text: string): Promise<boolean>;
   close(): void;
+  /** The chat's task queue; null for read-only sessions. */
+  queue(chatKey: string): { view: QueueView; actions: QueueActions } | null;
 }
 
 interface Comment {
@@ -67,13 +74,6 @@ interface Comment {
   line?: number;
   code: string;
   text: string;
-}
-
-function h<K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string): HTMLElementTagNameMap[K] {
-  const e = document.createElement(tag);
-  if (cls) e.className = cls;
-  if (text !== undefined) e.textContent = text;
-  return e;
 }
 
 export function composeReview(comments: Comment[]): string {
@@ -107,6 +107,9 @@ export class ReviewPanel {
   private expanded = new Set<string>();
   private comments = new Map<string, Comment[]>();
   private editing: { file: string; idx: number } | null = null;
+  private openReports = new Set<string>();
+  private handoffTo = new Map<string, string>();
+  private queueDrafts = new Map<string, { text: string }>();
   private seq = 0;
 
   constructor(
@@ -140,6 +143,15 @@ export class ReviewPanel {
     this.target = null;
   }
 
+  /** Redraw with current data; only the queue while a comment is being written. */
+  redraw() {
+    if (!this.target) return;
+    if (!this.editing) return this.render();
+    const old = this.root.querySelector(".queue");
+    const card = this.queueSection(this.target);
+    if (old && card) old.replaceWith(card);
+  }
+
   /** Re-read summary + diffs (debounce at the caller). */
   async refresh() {
     const t = this.target;
@@ -167,9 +179,14 @@ export class ReviewPanel {
   }
 
   private render() {
+    keepFocus(this.root, () => this.draw());
+  }
+
+  private draw() {
     const t = this.target;
     const r = this.root;
     const scrollTop = r.querySelector(".rv-scroll")?.scrollTop ?? 0;
+    const typing = r.contains(document.activeElement) && !!(document.activeElement as HTMLElement).dataset.queue;
     r.replaceChildren();
     if (!t) return;
     const head = r.appendChild(h("div", "rv-head"));
@@ -184,13 +201,23 @@ export class ReviewPanel {
     const scroll = r.appendChild(h("div", "rv-scroll"));
     if (this.error) scroll.appendChild(h("p", "error pad", this.error));
     const s = this.summary;
+    const queue = this.queueSection(t);
+    if (typing) {
+      requestAnimationFrame(() => {
+        const ta = r.querySelector<HTMLTextAreaElement>("[data-queue]");
+        ta?.focus();
+        ta?.setSelectionRange(ta.value.length, ta.value.length);
+      });
+    }
     if (!s) {
+      if (queue) scroll.appendChild(queue);
       scroll.appendChild(h("p", "rv-dim pad", this.loading ? "Reading the conversation…" : "No conversation yet."));
       return;
     }
     scroll.appendChild(this.summaryCard(t, s));
     const proof = proofCard(s.proof, t.canSend ? () => void this.a.send(t.key, PROVE_REQUEST) : null);
     if (proof) scroll.appendChild(proof);
+    if (queue) scroll.appendChild(queue);
     scroll.appendChild(this.changesList(t));
     requestAnimationFrame(() => (scroll.scrollTop = scrollTop));
 
@@ -210,6 +237,14 @@ export class ReviewPanel {
         this.render();
       };
     }
+  }
+
+  private queueSection(t: ReviewTarget): HTMLElement | null {
+    const q = this.a.queue(t.key);
+    if (!q) return null;
+    let draft = this.queueDrafts.get(t.key);
+    if (!draft) this.queueDrafts.set(t.key, (draft = { text: "" }));
+    return queueCard(q.view, draft, q.actions);
   }
 
   private summaryCard(t: ReviewTarget, s: ChatSummary): HTMLElement {
@@ -233,6 +268,7 @@ export class ReviewPanel {
 
     if (s.lastAssistant) {
       const det = card.appendChild(h("details", "rv-report"));
+      remembered(det, this.openReports, t.key);
       det.appendChild(h("summary", undefined, "Latest report"));
       const body = det.appendChild(h("div", "md"));
       body.innerHTML = renderMarkdown(s.lastAssistant); // escaped by renderMarkdown
@@ -242,12 +278,16 @@ export class ReviewPanel {
       const sel = row.appendChild(h("select"));
       sel.appendChild(h("option", undefined, "Hand off to chat…")).value = "";
       for (const o of t.others) sel.appendChild(h("option", undefined, o.name)).value = o.id;
+      sel.dataset.key = "handoff";
+      sel.value = t.others.some((o) => o.id === this.handoffTo.get(t.key)) ? this.handoffTo.get(t.key)! : "";
+      sel.onchange = () => this.handoffTo.set(t.key, sel.value);
       const go = row.appendChild(h("button", "btn", "Send context"));
       go.title = "Paste this chat's task, changed files and latest report into another chat";
       go.onclick = () => {
         if (!sel.value) return;
         void this.a.send(sel.value, composeHandoff(t.name, s));
         sel.value = "";
+        this.handoffTo.delete(t.key);
       };
     }
     return card;
@@ -283,11 +323,12 @@ export class ReviewPanel {
     if (f.status !== "modified") row.appendChild(h("span", `badge ${f.status}`, f.status));
     row.appendChild(h("span", "add", `+${f.additions}`));
     row.appendChild(h("span", "del", `−${f.deletions}`));
-    row.onclick = () => {
+    row.setAttribute("aria-expanded", String(open));
+    clickable(row, `f:${f.rel}`, () => {
       if (open) this.expanded.delete(f.rel);
       else this.expanded.add(f.rel);
       this.render();
-    };
+    });
     if (!open) return wrap;
     if (f.binary) {
       wrap.appendChild(h("p", "rv-dim pad", "Binary file"));
@@ -333,6 +374,8 @@ export class ReviewPanel {
       row.title = "Click to comment on this line";
       row.onclick = () => {
         if (window.getSelection()?.toString()) return;
+        const open = this.root.querySelector<HTMLTextAreaElement>(".rv-comment-edit textarea");
+        if (open?.value.trim()) return open.focus(); // don't lose an unfinished comment
         this.editing = { file, idx };
         this.render();
       };

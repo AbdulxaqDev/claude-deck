@@ -1,9 +1,9 @@
 [package]
 name = "claude-deck"
-version = "0.3.0"
+version = "0.4.0"
 description = "Multi-chat sidebar desktop app for Claude Code (macOS)"
 authors = ["AbdulxaqDev"]
-license = "MIT"
+license = "GPL-3.0-only"
 edition = "2021"
 rust-version = "1.91"
 resolver = "3"

@@ -1,6 +1,7 @@
 # Claude Deck — a desk for directing many Claude Code agents (macOS, Rust + Tauri)
 
-> **Claude does the work. Deck is where you direct it.**
+> **Claude says the tests pass. Claude Deck shows you whether they really ran, and whether
+> the code changed afterwards.**
 
 **Claude Deck** is a free, open-source **Claude Code GUI** for macOS: a lightweight
 **Claude Code session manager** that lets you run **multiple Claude Code sessions** side by
@@ -14,9 +15,9 @@ terminal tabs.
 
 | Inbox: what needs you | Proof check |
 |---|---|
-| ![Inbox with a collision warning, a permission request and a finished chat](docs/inbox.png) | ![Proof check showing an outdated test run](docs/proof.png) |
-| **Review with line comments** | **Today** |
-| ![Review panel with a highlighted diff and a line comment](docs/review.png) | ![Today recap per project](docs/today.png) |
+| ![Inbox with a permission request, a finished chat and a collision warning](docs/inbox.png) | ![Proof check showing an outdated test run](docs/proof.png) |
+| **Up next, only if tests pass** | **Review with line comments** |
+| ![Two tasks lined up for a chat, waiting for the proof check](docs/queue.png) | ![Review panel with a highlighted diff and a line comment](docs/review.png) |
 
 <sub>Real interface, invented demo data.</sub>
 
@@ -52,6 +53,11 @@ Claude Deck is built around that:
   they passed, and whether the code **changed afterwards**. It never guesses: if a command
   hides its result (`npm test | tail`), Deck says "unclear". One click asks Claude to
   prove it. ([How it works](#how-the-proof-check-works))
+- **Up next**: line up tasks for a chat. Deck sends the next one only when Claude has
+  finished **and the proof check passes**. It stops and tells you if tests failed, if
+  Claude asked you something, or if you interrupted it.
+- **How your last chats ended**: open a project and see at once which of your recent
+  chats really ended with passing tests.
 - **Collision warning**: two chats changed the same file in the last hour? Deck shows
   which chats and files, and **Tell both chats** asks them to re-read the files and keep
   each other's changes.
@@ -72,8 +78,9 @@ Claude Deck is built around that:
   one click, so parallel chats stay in sync.
 - **Today (⌘D)**: what Claude did today in each project: chats, prompts, files changed
   and the final report of each conversation.
+- **Your chats come back** after a restart or an update, paused until you click them.
 - **Live step line**: under each chat's name in the sidebar, what it's doing right now
-  (`Edit src/api.ts`, `Bash npm test`…) or `Done · 3 files changed`.
+  (`Edit src/api.ts`, `Bash npm test`…), or how it ended (`12 tests passed · 3 files`).
 
 ### Running chats
 
@@ -108,10 +115,11 @@ Claude Deck is built around that:
 Download the latest `.dmg` from the [Releases](../../releases) page. The build is
 universal (Apple Silicon + Intel).
 
-The app is **not notarized** by Apple. The first time you open it, **right-click (or
-Control-click) the app in Finder and choose Open**, then confirm. macOS remembers the
-choice. On recent macOS versions you may instead have to allow it under **System Settings
-→ Privacy & Security → Open Anyway**.
+The app is **not notarized** by Apple (that needs a paid developer account), so macOS
+blocks it the first time. Open it once, close the message, then go to **System Settings →
+Privacy & Security** and click **Open Anyway** (offered for about an hour after the
+attempt). macOS remembers the choice. On older versions you can also Control-click the app
+and choose **Open**.
 
 Removing the quarantine flag (`xattr -dr com.apple.quarantine "/Applications/Claude
 Deck.app"`) also works, but it switches off Gatekeeper's check for that app. Only do this
@@ -223,7 +231,7 @@ under **CHATS** with a tag naming the terminal it runs in (`iTerm`, `Terminal`, 
 - Clicking a **History** entry that's live elsewhere opens the live view. It never starts a
   second copy of the session.
 
-## How status icons work
+## How live status works
 
 Each chat's PTY gets two environment variables:
 
@@ -233,7 +241,8 @@ Each chat's PTY gets two environment variables:
 Claude Code [hooks](https://docs.anthropic.com/en/docs/claude-code/hooks) run a tiny POSIX
 sh helper, `~/.claude-deck/bin/claude-deck-hook <state>`. When both variables are set, it
 sends `"<chat id> <state>"` to the socket in the background (via `nc -U`). Outside Claude
-Deck it exits immediately. It never prints, never blocks and always exits 0.
+Deck it exits immediately. Apart from permission requests, which wait for your answer in
+Deck, it never prints or blocks. It always exits 0.
 
 To enable it, click **Setup** at the bottom of the sidebar (or **Enable…** on the first-run
 prompt). The dialog shows exactly what will be added. When you confirm, it:
@@ -270,13 +279,17 @@ To set it up manually instead, copy `src-tauri/resources/claude-deck-hook.sh` to
     ],
     "SessionEnd": [
       { "hooks": [ { "type": "command", "command": "\"$HOME/.claude-deck/bin/claude-deck-hook\" clear", "timeout": 5 } ] }
+    ],
+    "PermissionRequest": [
+      { "hooks": [ { "type": "command", "command": "\"$HOME/.claude-deck/bin/claude-deck-hook\" permission", "timeout": 3600 } ] }
     ]
   }
 }
 ```
 
 For `notification`, the helper reads the hook JSON from stdin: `permission_prompt` maps to
-*needs input* and `idle_prompt` maps to *done*. Run with no argument, it works out the state
+*needs input* and `idle_prompt` to *rest* (idle, but maybe interrupted, so the task queue
+stays put). `permission` asks the app and prints your decision. Run with no argument, it works out the state
 from `hook_event_name`.
 
 Chats started before you enable the hooks show icons once they're restarted.
@@ -295,9 +308,16 @@ nothing leaves your Mac.
 | **Result unclear** | A check ran, but its result isn't in the record (piped output, background run) |
 | **Not tested** | The chat changed code and ran no checks |
 
-Limits: it only knows about commands and edits made by that chat. Edits by you, by other
-chats or by subagents aren't counted, custom test scripts may not be recognized, and
-"passed" means the tests Claude chose to run passed, not that they cover the change.
+Limits:
+
+- It knows about commands and edits made by that chat and its subagents. Edits by you or
+  by other chats aren't counted.
+- Some test commands and custom scripts aren't recognized, and unusual output gives
+  "unclear" rather than a guess.
+- "Passed" means the tests Claude chose to run passed, not that they cover the change.
+
+If you see a wrong "passed", please [open an issue](https://github.com/AbdulxaqDev/claude-deck/issues)
+with the command (not your conversation). That is the bug we most want to fix.
 
 ## How history works
 
@@ -362,12 +382,17 @@ What Claude Deck can do on your Mac, and where it writes:
   folder, the arguments, and four environment variables (`TERM_PROGRAM`, `TMUX`,
   `CLAUDE_DECK_CHAT` and `CLAUDE_DECK_SOCK`). Everything else in another process's
   environment is discarded.
+- **Types into chats:** only text you send or line up, and only while a `claude` process
+  owns that chat's terminal, is finished, and shows no prompt or menu. This is checked in
+  Rust for the paste and again for Enter. Control characters are removed.
+- **Runs git** to show diffs, with the repository's own hooks, filters, external diff and
+  pager commands switched off.
 - **Stops processes:** its own chats, and an external `claude` process only after you
   confirm **Take over**. It checks the PID and start time again right before signalling.
 - **Writes:**
   - `~/Library/Application Support/io.github.claudedeck/state.json` (0600)
   - `~/.claude-deck/` (0700): the hook helper and the status socket
-  - `~/.claude/settings.json`, only when you enable status icons. This uses a one-time
+  - `~/.claude/settings.json`, only when you enable live status. This uses a one-time
     0600 backup, an atomic replace that keeps the file's mode (and a symlink, if it is
     one), and leaves other hooks untouched. **Disable** removes exactly the entries Deck
     added.
@@ -386,7 +411,7 @@ endorsed by Anthropic. "Claude" and "Claude Code" are trademarks of Anthropic, P
 
 **Does it change how Claude Code works?** No. It runs the same `claude` CLI you use in
 a terminal, with your login shell's environment. The only file it changes outside its own
-folders is `~/.claude/settings.json`, and only when you enable status icons.
+folders is `~/.claude/settings.json`, and only when you enable live status.
 
 **Where is my data?** Recent projects and chat names are stored in
 `~/Library/Application Support/io.github.claudedeck/state.json`. Conversations stay where
@@ -401,7 +426,6 @@ portable, but this hasn't been tested on other platforms.
 
 ## Roadmap
 
-- Restore open chats after relaunch
 - Resizable sidebar, light theme, font settings
 - Search in terminal and in history
 - Drag to reorder chats; pin projects
@@ -415,4 +439,6 @@ PRs are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
-[MIT](LICENSE) © 2026 AbdulxaqDev
+[GPL-3.0](LICENSE) © 2026 AbdulxaqDev. You can use, study, change and share Claude Deck. If
+you distribute a changed version, you must publish its source under the same license and
+keep the copyright notice. Versions up to 0.2.0 were released under the MIT license.

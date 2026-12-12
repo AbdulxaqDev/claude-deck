@@ -8,8 +8,9 @@ import { LiveView } from "./liveview";
 import { Updater } from "./updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { getCurrentWindow, UserAttentionType } from "@tauri-apps/api/window";
-import { Desk, permCard, type Choice, type DeskChat, type PermRequest, type RecapProject, type RecapSession } from "./desk";
-import { collisionMessage, findCollisions, proofLabel, PROVE_REQUEST, type Collision } from "./trust";
+import { Desk, notePerms, permCard, type Choice, type DeskChat, type PermRequest, type RecapProject, type RecapSession } from "./desk";
+import { holdReason, MAX_QUEUE, type QueueActions, type QueueView } from "./queue";
+import { collisionMessage, findCollisions, pastCard, proofLabel, proofTone, PROVE_REQUEST, settle, type Collision } from "./trust";
 import { ReviewPanel, type ChatSummary, type ReviewTarget } from "./review";
 import {
   Sidebar,
@@ -30,7 +31,34 @@ interface Chat {
   status: ChatStatus;
   unread: boolean;
   exited: boolean;
+  /** Restored after a restart; its process starts when the chat is opened. */
+  asleep: boolean;
+  /** Checking whether the session runs elsewhere before starting it. */
+  waking: boolean;
+  /** Deck is typing into Claude's prompt right now. */
+  sending: boolean;
+  /** Messages to send as soon as Claude finishes its current turn. */
+  outbox: string[];
+  /** When the current or last turn started. */
+  turnMs: number;
+  /** The user has typed something in the terminal prompt without sending it. */
+  draft: boolean;
+  lastKey: string;
+  queue: string[];
+  gate: boolean;
+  /** Why the queue stopped. */
+  blocked: string | null;
   term: ChatTerminal;
+}
+
+/** What is remembered across restarts (see OpenChat in projects.rs). */
+interface OpenChat {
+  project: string;
+  sessionId: string;
+  name: string;
+  active: boolean;
+  queue: string[];
+  gate: boolean;
 }
 
 /** A session of this project running in another terminal (iTerm, …). */
@@ -108,6 +136,7 @@ const sidebar = new Sidebar($("sidebar"), {
   selectProject: (p) => void switchProject(p),
   removeProject: async (p) => {
     S.projects = await invoke<RecentProject[]>("project_remove", { path: p });
+    forgetRemembered();
     render();
   },
   openProject: () => void pickProject(),
@@ -158,9 +187,11 @@ const desk = new Desk($("desk-view"), {
   },
   reply: (id, text) => sendToChat(id, text),
   prove: (id) => void sendToChat(id, PROVE_REQUEST),
+  sendNext: (id) => void sendNext(id),
   warnBoth: (c) => void warnBoth(c),
+  openSetup: () => void openHooksModal(),
   dismissCollision: (c) => {
-    S.collisionsDone.add(c.key);
+    settle(c, S.collisionsDone);
     render();
   },
   markRead: (id) => {
@@ -172,6 +203,7 @@ const desk = new Desk($("desk-view"), {
 const review = new ReviewPanel($("review"), {
   send: (key, text) => sendToChat(key, text),
   close: () => setReview(false),
+  queue: (key) => queueFor(key),
 });
 
 // ---------------------------------------------------------------- helpers
@@ -193,31 +225,47 @@ const projectEntryIds = (): string[] => [
   ...S.external.map((e) => EXT + e.sessionId),
 ];
 const hasPerm = (c: Chat) => S.perms.some((p) => p.chatId === c.id);
-const needsAttention = (c: Chat) => hasPerm(c) || (!c.exited && c.status === "waiting") || (c.unread && c.status === "done");
+const needsAttention = (c: Chat) => hasPerm(c) || (!c.exited && c.status === "waiting") || (c.unread && c.status === "done") || !!c.blocked;
 
 /** Sidebar/inbox one-liner for what a chat is doing. */
 function stepLine(sessionId: string, status: ChatStatus): string | null {
   const s = S.summaries.get(sessionId);
   if (!s) return null;
   if (status === "running") return s.currentStep;
+  if (s.stopped) return s.stopped === "error" ? "Stopped with an error" : "Stopped by you";
   if (status === "done" && s.files.length) {
-    const proof = proofLabel(s.proof)?.text.toLowerCase();
-    return `Done · ${s.files.length} file${s.files.length === 1 ? "" : "s"}${proof ? ` · ${proof}` : " changed"}`;
+    const n = `${s.files.length} file${s.files.length === 1 ? "" : "s"}`;
+    const proof = s.proof.verdict === "stale" ? "Test again" : proofLabel(s.proof)?.text;
+    return proof ? `${proof} · ${n}` : `Done · ${n} changed`;
   }
   return null;
+}
+
+const chatTone = (sessionId: string) => {
+  const s = S.summaries.get(sessionId);
+  return s && proofTone(s.proof);
+};
+
+function chatStep(c: Chat): string | null {
+  if (c.asleep) return "Paused · click to continue";
+  if (c.exited) return null;
+  const step = stepLine(c.sessionId, c.status);
+  const n = c.queue.length + c.outbox.length;
+  if (!n) return step;
+  const next = c.blocked ? `${n} paused` : `${n} up next`;
+  return step ? `${step} · ${next}` : next;
 }
 
 /** Open chats (and external sessions) that changed the same files recently. */
 function currentCollisions(): Collision[] {
   const name = (path: string) => S.projects.find((p) => p.path === path)?.name ?? path.split("/").pop() ?? path;
   const files = (sessionId: string) => S.summaries.get(sessionId)?.files ?? [];
-  const all = findCollisions([
+  return findCollisions([
     ...S.chats.filter((c) => !c.exited).map((c) => ({ id: c.id, name: c.name, projectName: name(c.project), canSend: true, files: files(c.sessionId) })),
     ...S.external
       .filter((e) => !e.ended)
       .map((e) => ({ id: EXT + e.sessionId, name: e.title, projectName: S.current?.name ?? "", canSend: false, files: files(e.sessionId) })),
-  ]);
-  return all.filter((c) => !S.collisionsDone.has(c.key));
+  ], S.collisionsDone);
 }
 
 function collisionNote(id: string): string | null {
@@ -228,7 +276,7 @@ function collisionNote(id: string): string | null {
 async function warnBoth(c: Collision) {
   const a = !c.a.canSend || (await sendToChat(c.a.id, collisionMessage(c.b.name, c.files)));
   const b = !c.b.canSend || (await sendToChat(c.b.id, collisionMessage(c.a.name, c.files)));
-  if (a && b) S.collisionsDone.add(c.key);
+  if (a && b) settle(c, S.collisionsDone);
   render();
 }
 
@@ -244,6 +292,7 @@ function focusActive() {
 
 function render() {
   S.collisions = currentCollisions();
+  notePerms(S.perms);
   const active = activeChat();
   const ext = activeExternal();
   const extIds = new Set(S.external.map((e) => e.sessionId));
@@ -259,7 +308,8 @@ function render() {
       unread: c.unread,
       exited: c.exited,
       active: c === active,
-      step: c.exited ? null : stepLine(c.sessionId, c.status),
+      step: chatStep(c),
+      tone: chatTone(c.sessionId),
       perm: hasPerm(c),
       collision: collisionNote(c.id),
     })).concat(
@@ -303,6 +353,7 @@ function render() {
   renderDesk();
   renderReviewButton();
   updateBadge();
+  rememberChats();
 }
 
 // ---------------------------------------------------------------- views
@@ -322,7 +373,7 @@ function renderDesk() {
   if (S.view === "chat") return;
   // Don't rebuild under the user's fingers (a deny reason being typed).
   if (document.activeElement?.classList.contains("perm-reason") && el.contains(document.activeElement)) return;
-  if (S.view === "inbox") desk.renderInbox(deskChats(), S.perms, S.collisions);
+  if (S.view === "inbox") desk.renderInbox(deskChats(), S.perms, S.collisions, !!S.hooks?.enabled && !S.info?.statusSocketError);
   else desk.renderToday(S.recap, S.recapErr, (p, s) => void openRecapSession(p, s));
 }
 
@@ -341,6 +392,8 @@ function deskChats(): DeskChat[] {
       lastAssistant: s?.lastAssistant ?? null,
       files: s?.files.length ?? 0,
       proof: s?.proof ?? null,
+      queued: c.queue.length,
+      blocked: c.blocked,
       updatedMs: s?.updatedMs ?? null,
     };
   });
@@ -360,6 +413,8 @@ function deskChats(): DeskChat[] {
         lastAssistant: s?.lastAssistant ?? null,
         files: s?.files.length ?? 0,
         proof: s?.proof ?? null,
+        queued: 0,
+        blocked: null,
         updatedMs: s?.updatedMs ?? e.mtimeMs,
       });
     }
@@ -447,6 +502,8 @@ function scheduleSummary(project: string, sessionId: string, delay = 1500) {
       try {
         const s = await invoke<ChatSummary>("chat_summary", { project, sessionId });
         S.summaries.set(sessionId, s);
+        const c = S.chats.find((x) => x.sessionId === sessionId);
+        if (c) noticeStop(c, s);
       } catch {
         return; // no transcript yet
       }
@@ -471,7 +528,7 @@ function renderPermBar(active: Chat | undefined) {
   const key = list.map((p) => p.id).join(",");
   if (key === permBarKey) return;
   permBarKey = key;
-  bar.replaceChildren(...list.map((p) => permCard(p, { decide: (id, ch, m) => void decide(id, ch, m) }, true)));
+  bar.replaceChildren(...list.map((p) => permCard(p, { decide: (id, ch, m) => void decide(id, ch, m) })));
   bar.hidden = !list.length;
 }
 
@@ -503,32 +560,198 @@ function toast(text: string) {
   toastTimer = window.setTimeout(() => t!.classList.remove("show"), 2200);
 }
 
-/** Type a message into a chat's Claude prompt (bracketed paste) and submit it.
- *  False if it couldn't be sent, so callers keep the draft. */
+/** Why Deck must not type into this chat right now. Enter would accept a menu
+ *  that is open in the terminal, so only a finished, idle prompt is safe. */
+function sendProblem(c: Chat): string | null {
+  if (hasPerm(c) || c.status === "waiting") return "It is waiting for an answer in its terminal";
+  if (c.sending || c.status === "running") return "Claude is still working";
+  if (c.status === null) {
+    return S.hooks?.enabled ? "Claude is still starting" : "Deck can't tell if it is safe to type there. Turn on live status (Setup, bottom left)";
+  }
+  if (c.draft) return DRAFT;
+  return null;
+}
+const DRAFT = "Its prompt has text you haven't sent yet";
+
+/** Follow keyboard input to know if unsent text may be in Claude's prompt. */
+function trackDraft(c: Chat, data: string) {
+  if (c.status === "waiting" || hasPerm(c)) return; // answering a menu
+  const recall = ["\x1b[A", "\x1b[B", "\x1bOA", "\x1bOB", "\x10", "\x0e", "\x19"]; // history keys, yank
+  if (data === "\r") c.draft = c.lastKey === "\\"; // backslash + Enter is a new line
+  else if (data === "\x03") c.draft = false;
+  else if (recall.includes(data) || data.startsWith("\x1b[200~") || (data >= " " && data !== "\x7f")) c.draft = true;
+  c.lastKey = data;
+}
+
+// ---------------------------------------------------------------- up next
+function queueFor(key: string): { view: QueueView; actions: QueueActions } | null {
+  const c = chatById(key);
+  if (!c) return null;
+  const changed = () => {
+    if (!c.queue.length) c.blocked = null;
+    render();
+    review.redraw();
+  };
+  return {
+    view: {
+      items: c.queue,
+      gate: c.gate,
+      blocked: c.blocked,
+      ready: !c.exited && !hasPerm(c) && !c.sending && (c.status === "done" || c.status === "idle"),
+      live: !!S.hooks?.enabled,
+    },
+    actions: {
+      add: (text) => {
+        if (c.queue.length < MAX_QUEUE) c.queue = [...c.queue, text];
+        changed();
+      },
+      remove: (i, text) => {
+        if (c.queue[i] === text) c.queue = c.queue.filter((_, x) => x !== i);
+        changed();
+      },
+      setGate: (on) => {
+        c.gate = on;
+        changed();
+      },
+      sendNext: () => void sendNext(c.id),
+    },
+  };
+}
+
+async function sendNext(id: string) {
+  const c = chatById(id);
+  const text = c?.queue[0];
+  if (!c || text === undefined || c.sending || c.status === "running") return;
+  c.queue = c.queue.slice(1); // taken off first so it can never be sent twice
+  if (await sendToChat(c.id, text)) c.blocked = null;
+  else c.queue = [text, ...c.queue];
+  render();
+  review.redraw();
+}
+
+/** Stop the queue and tell the user. Unsent messages become its first tasks. */
+function holdQueue(c: Chat, reason: string) {
+  c.queue = [...c.outbox, ...c.queue];
+  c.outbox = [];
+  c.blocked = reason;
+  c.unread = !(c.term.isVisible && document.hasFocus());
+  render();
+  review.redraw();
+}
+
+function holdIfPending(c: Chat, reason: string) {
+  if (c.queue.length + c.outbox.length) holdQueue(c, reason);
+}
+
+/** Claude Code reports no "finished" for a turn that was interrupted or failed,
+ *  but notes it in the conversation. */
+function noticeStop(c: Chat, s: ChatSummary) {
+  if (!s.stopped || c.exited || hasPerm(c) || (s.updatedMs ?? 0) < c.turnMs) return;
+  if (c.status !== "running" && c.status !== "waiting") return;
+  if (s.stopped === "interrupted") {
+    c.status = "idle";
+    holdIfPending(c, "You stopped Claude");
+  } else {
+    c.status = "done";
+    c.unread = !(c.term.isVisible && document.hasFocus());
+    holdIfPending(c, "Claude stopped with an error");
+  }
+}
+
+/** Claude finished: send waiting messages or the next task, or say why not. */
+async function onFinished(c: Chat) {
+  const turn = c.turnMs;
+  const current = () => c.status === "done" && !c.exited && !c.sending && c.turnMs === turn && S.chats.includes(c);
+  if (c.outbox.length) {
+    await new Promise((r) => setTimeout(r, 400));
+    if (!current()) return;
+    const problem = sendProblem(c);
+    if (problem) return holdQueue(c, problem);
+    const text = c.outbox.join("\n\n");
+    c.outbox = [];
+    const err = await typeInto(c, text);
+    if (err) {
+      c.outbox = [text, ...c.outbox];
+      holdQueue(c, err);
+    }
+    return;
+  }
+  await new Promise((r) => setTimeout(r, 1800)); // the transcript is written just after Stop
+  if (!current() || !c.queue.length) return;
+  let reason: string | null;
+  try {
+    const s = await invoke<ChatSummary>("chat_summary", { project: c.project, sessionId: c.sessionId });
+    S.summaries.set(c.sessionId, s);
+    // After /clear the conversation continues in a file Deck doesn't follow.
+    reason = (s.updatedMs ?? 0) < turn ? "Deck can't see this chat's latest messages" : holdReason(s, c.gate);
+  } catch {
+    reason = "The conversation couldn't be read";
+  }
+  if (!current() || !c.queue.length) return;
+  reason ??= sendProblem(c);
+  if (reason) holdQueue(c, reason);
+  else await sendNext(c.id);
+}
+
+/** Paste text into Claude's prompt and press Enter. Returns the problem, if any.
+ *  Rust refuses unless Claude itself is running in the terminal. */
+async function typeInto(c: Chat, text: string): Promise<string | null> {
+  const before = c.status;
+  c.sending = true;
+  try {
+    await invoke("claude_paste", { chatId: c.id, text });
+    await new Promise((r) => setTimeout(r, 150));
+    // A menu may have opened in the meantime; Enter would accept it.
+    if (hasPerm(c) || c.status !== before) {
+      c.draft = true;
+      return "The text is in its prompt but was not sent, because the chat changed at that moment";
+    }
+    await invoke("claude_submit", { chatId: c.id });
+    c.status = "running";
+    c.turnMs = Date.now();
+    c.unread = false;
+    c.draft = false;
+    return null;
+  } catch (e) {
+    return String(e).replace(/\.$/, "");
+  } finally {
+    c.sending = false;
+    render();
+  }
+}
+
+/** Send a message to a chat now, or when Claude finishes its current turn.
+ *  False if it wasn't accepted, so callers keep the text. */
 async function sendToChat(chatId: string, text: string): Promise<boolean> {
   const c = chatById(chatId);
   if (!c || c.exited) {
-    await message("That chat isn't running. Open it and press Enter to restart it first.", { title: "Cannot send", kind: "warning" });
+    await message("That chat isn't running. Open it first, then send this again.", { title: "Not sent", kind: "warning" });
     return false;
   }
-  // Enter would pick an option in a prompt or menu that is open in the terminal.
-  if (hasPerm(c) || c.status === "waiting") {
-    await message(`“${c.name}” is waiting for an answer to its own question. Answer that first, then send this.`, { title: "Not sent", kind: "warning" });
+  if (!hasPerm(c) && (c.sending || c.status === "running")) {
+    c.outbox = [...c.outbox, text];
+    toast(`“${c.name}” is working. This will be sent when it finishes.`);
+    render();
+    return true;
+  }
+  let problem = sendProblem(c);
+  if (problem === DRAFT) {
+    const ok = await ask(`The prompt of “${c.name}” may contain text you haven't sent. Your message would be added to it.`, {
+      title: "Unsent text",
+      kind: "warning",
+      okLabel: "Send anyway",
+      cancelLabel: "Cancel",
+    });
+    if (!ok) return false;
+    c.draft = false;
+    problem = sendProblem(c);
+  }
+  problem ??= await typeInto(c, text);
+  if (problem) {
+    await message(`“${c.name}”: ${problem}.`, { title: "Not sent", kind: "warning" });
     return false;
   }
-  // Only printable text, tabs and newlines; no escape sequences can be smuggled in.
-  const clean = text.replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
-  try {
-    await invoke("pty_write", { chatId, data: `\x1b[200~${clean}\x1b[201~` });
-    await new Promise((r) => setTimeout(r, 150));
-    await invoke("pty_write", { chatId, data: "\r" });
-  } catch (e) {
-    await message(String(e), { title: "Cannot send", kind: "error" });
-    return false;
-  }
-  c.unread = false;
   toast(`Sent to “${c.name}”`);
-  render();
   return true;
 }
 
@@ -567,9 +790,37 @@ function renderEmpty(active: unknown) {
     p.textContent = "No chats open in this project. Start a new one or resume a session from History.";
     btn.textContent = "New chat ";
     kbd.textContent = "⌘T";
-    btn.onclick = () => startNewChat();
+    btn.onclick = () => void createChat(`Chat ${projectChats().length + 1}`, null, false);
   }
   btn.appendChild(kbd);
+  if (S.current) {
+    const past = S.history.slice(0, PAST).flatMap((s) => {
+      const sum = S.summaries.get(s.sessionId);
+      return sum ? [{ key: s.sessionId, title: s.title, proof: sum.proof }] : [];
+    });
+    const list = pastCard(past, (id) => {
+      const s = S.history.find((x) => x.sessionId === id);
+      if (s) void openHistory(s);
+    });
+    if (list) card.appendChild(list);
+  }
+}
+
+const PAST = 10;
+/** Check how the latest saved chats ended, one at a time, while the start page shows. */
+let checkingPast = "";
+async function checkPastChats() {
+  const project = S.current?.path;
+  if (!project || checkingPast === project || activeChat() || activeExternal()) return;
+  checkingPast = project;
+  for (const s of S.history.slice(0, PAST)) {
+    if (S.summaries.has(s.sessionId)) continue;
+    const sum = await invoke<ChatSummary>("chat_summary", { project, sessionId: s.sessionId }).catch(() => null);
+    if (S.current?.path !== project) return;
+    if (sum) S.summaries.set(s.sessionId, sum);
+  }
+  checkingPast = "";
+  render();
 }
 
 // ---------------------------------------------------------------- projects
@@ -592,10 +843,12 @@ async function switchProject(path: string) {
   S.editing = null;
   try {
     S.projects = await invoke<RecentProject[]>("project_touch", { path });
+    forgetRemembered();
   } catch (e) {
     await ask(String(e), { title: "Cannot open project", kind: "error", okLabel: "OK", cancelLabel: "Remove from recents" }).then(
       async (ok) => {
         if (!ok) S.projects = await invoke<RecentProject[]>("project_remove", { path });
+    forgetRemembered();
       },
     );
     render();
@@ -626,6 +879,7 @@ function showActiveTerminal() {
   for (const c of S.chats) if (c !== active) c.term.hide();
   if (active) {
     active.term.show();
+    if (active.asleep) void wakeChat(active);
     if (active.unread) active.unread = false;
   }
   if (ext && S.current) {
@@ -704,10 +958,12 @@ function makeTerminal(chat: Omit<Chat, "term">): ChatTerminal {
     onInput: (data, binary) => {
       const c = chatById(chat.id);
       if (!c) return;
+      if (c.waking) return;
       if (c.exited) {
-        if (data.includes("\r")) void restartChat(c);
+        if (data.includes("\r")) void (c.asleep ? wakeChat(c) : restartChat(c));
         return;
       }
+      if (!binary) trackDraft(c, data);
       invoke("pty_write", { chatId: c.id, data, binary }).catch(() => {});
     },
     onResize: (cols, rows) => {
@@ -718,6 +974,118 @@ function makeTerminal(chat: Omit<Chat, "term">): ChatTerminal {
     },
     openLink: (url) => void openUrl(url),
   });
+}
+
+const newChat = () => ({
+  asleep: false,
+  waking: false,
+  sending: false,
+  outbox: [] as string[],
+  turnMs: 0,
+  draft: false,
+  lastKey: "",
+  queue: [] as string[],
+  gate: true,
+  blocked: null as string | null,
+});
+
+// ---------------------------------------------------------------- reopening chats
+/** Project list changed, which filters what Rust keeps: save again. */
+function forgetRemembered() {
+  if (remembered !== null) remembered = "";
+}
+let remembered: string | null = null; // null until the saved chats are loaded
+function rememberChats() {
+  if (remembered === null) return;
+  const chats: OpenChat[] = S.chats.map((c) => ({
+    project: c.project,
+    sessionId: c.sessionId,
+    name: c.name,
+    active: S.activeByProject.get(c.project) === c.id,
+    queue: [...c.outbox, ...c.queue],
+    gate: c.gate,
+  }));
+  const json = JSON.stringify(chats);
+  if (json === remembered) return;
+  remembered = json;
+  void invoke("set_open_chats", { chats }).catch(() => {});
+}
+
+/** Bring back the chats from last time, without starting their processes. */
+async function restoreChats() {
+  let saved: OpenChat[];
+  try {
+    saved = await invoke<OpenChat[]>("open_chats");
+  } catch {
+    return; // leave what is saved untouched
+  }
+  for (const o of saved) {
+    const base = {
+      ...newChat(),
+      id: crypto.randomUUID(),
+      project: o.project,
+      name: o.name,
+      sessionId: o.sessionId,
+      status: null as ChatStatus,
+      unread: false,
+      exited: true,
+      asleep: true,
+      queue: o.queue,
+      gate: o.gate,
+    };
+    S.chats.push({ ...base, term: makeTerminal(base) });
+    if (o.active) S.activeByProject.set(o.project, base.id);
+    scheduleSummary(o.project, o.sessionId, 800);
+  }
+  remembered = "";
+}
+
+/** Start a restored chat, unless its session is now running somewhere else. */
+async function wakeChat(c: Chat) {
+  if (!c.asleep || c.waking) return;
+  c.waking = true;
+  const others = S.chats.filter((x) => x.project === c.project && !x.asleep).map((x) => x.sessionId);
+  const list = await invoke<ExternalSession[]>("external_scan", { project: c.project, exclude: others }).catch(() => []);
+  const ext = list.find((e) => e.sessionId === c.sessionId);
+  let start = !ext;
+  if (ext && !ext.exact && S.chats.includes(c)) {
+    start = await ask(`This conversation may already be open in ${ext.terminal}. Running it in two places can mix up its history.`, {
+      title: `Continue “${c.name}” here?`,
+      kind: "warning",
+      okLabel: "Continue here",
+      cancelLabel: "Keep paused",
+    });
+  }
+  c.waking = false;
+  if (!S.chats.includes(c)) return;
+  if (start) {
+    c.asleep = false;
+    c.term.write("\x1bc");
+    await restartChat(c);
+    focusActive();
+    return;
+  }
+  if (ext?.exact && !c.queue.length) {
+    const wasActive = activeChat() === c;
+    dropChat(c);
+    toast(`“${c.name}” is running in ${ext.terminal}`);
+    if (wasActive) {
+      ++extSeq; // a scan started before the chat was dropped would miss it
+      S.external = list;
+      activateChat(EXT + ext.sessionId);
+      void refreshExternal();
+    } else render();
+    return;
+  }
+  c.term.write(`\x1bc\x1b[2mPaused: this conversation is open in ${ext!.terminal}. Close it there, then press Enter to continue here.\x1b[0m\r\n`);
+}
+
+function dropChat(c: Chat) {
+  void invoke("pty_kill", { chatId: c.id });
+  S.perms = S.perms.filter((p) => p.chatId !== c.id);
+  c.term.dispose();
+  S.chats = S.chats.filter((x) => x !== c);
+  if (S.activeByProject.get(c.project) === c.id) S.activeByProject.delete(c.project);
 }
 
 async function createChat(name: string, resumeId: string | null, persistName: boolean) {
@@ -731,6 +1099,7 @@ async function createChat(name: string, resumeId: string | null, persistName: bo
     status: null as ChatStatus,
     unread: false,
     exited: false,
+    ...newChat(),
   };
   const chat: Chat = { ...base, term: makeTerminal(base) };
   S.chats.push(chat);
@@ -856,7 +1225,7 @@ async function refreshExternal() {
   const project = S.current?.path;
   if (!project) return;
   const seq = ++extSeq;
-  const exclude = S.chats.filter((c) => c.project === project).map((c) => c.sessionId);
+  const exclude = S.chats.filter((c) => c.project === project && !c.asleep).map((c) => c.sessionId);
   let list: ExternalSession[];
   try {
     list = await invoke<ExternalSession[]>("external_scan", { project, exclude });
@@ -864,6 +1233,13 @@ async function refreshExternal() {
     return;
   }
   if (seq !== extSeq || S.current?.path !== project) return;
+  // A paused chat whose session was continued in another terminal is that session now.
+  // Only when that is certain, and never when tasks are lined up for it.
+  for (const c of S.chats.filter((c) => c.asleep && !c.waking && c.project === project)) {
+    const e = list.find((e) => e.sessionId === c.sessionId);
+    if (e?.exact && !c.queue.length) dropChat(c);
+    else if (e) list = list.filter((x) => x !== e);
+  }
   // Keep the session being viewed in the list (marked ended) if its process went away.
   // Sessions open as Deck chats are never shown as external.
   const open = new Set(S.chats.filter((c) => c.project === project).map((c) => c.sessionId));
@@ -925,6 +1301,7 @@ async function refreshHistory() {
     if (seq !== histSeq || S.current?.path !== project) return;
     S.history = list;
     render();
+    void checkPastChats();
   } catch {
     /* ignore */
   }
@@ -1035,7 +1412,7 @@ async function installUpdate() {
   const running = S.chats.filter((c) => !c.exited).length;
   if (running > 0) {
     const ok = await ask(
-      `Restarting will stop ${running} running chat${running === 1 ? "" : "s"}; ${running === 1 ? "it" : "they"} can be resumed from History.`,
+      `Restarting will stop ${running} running chat${running === 1 ? "" : "s"}; ${running === 1 ? "it reopens" : "they reopen"} afterwards where the conversation left off.`,
       { title: "Restart to update", kind: "warning", okLabel: "Restart", cancelLabel: "Later" },
     );
     if (!ok) {
@@ -1143,14 +1520,31 @@ async function init() {
   await listen<{ chatId: string; state: string }>("chat-state", (e) => {
     const c = chatById(e.payload.chatId);
     if (!c) return;
-    const s = (e.payload.state === "clear" ? null : e.payload.state) as ChatStatus;
-    if (s === "done") {
-      const seen = c.term.isVisible && document.hasFocus();
-      if (c.status !== "done") c.unread = !seen;
-    } else {
-      c.unread = false;
+    if (e.payload.state === "rest") {
+      // Waiting for input without having finished: interrupted, or an error.
+      if (c.status === "done" || c.status === "idle") return;
+      const stopped = c.status === "running";
+      c.status = stopped || c.status === "waiting" ? "done" : "idle";
+      if (stopped) holdIfPending(c, "Claude stopped before finishing");
+      scheduleSummary(c.project, c.sessionId, 300);
+      render();
+      return;
     }
+    const s = (e.payload.state === "clear" ? null : e.payload.state) as ChatStatus;
+    if (s === "running") {
+      if (c.status !== "running") {
+        c.turnMs = Date.now();
+        c.draft = false;
+      }
+      c.blocked = null;
+    }
+    const pending = c.queue.length + c.outbox.length > 0;
+    const finished = s === "done" && c.status !== "done";
+    if (finished && pending) c.unread = false; // onFinished decides
+    else if (finished) c.unread = !(c.term.isVisible && document.hasFocus());
+    else if (s !== "done") c.unread = false;
     c.status = s;
+    if (finished && pending) void onFinished(c);
     if (s === "waiting" || s === "done" || s === null) scheduleSummary(c.project, c.sessionId, 300);
     else scheduleSummary(c.project, c.sessionId, 2500);
     render();
@@ -1175,6 +1569,7 @@ async function init() {
     const c = chatById(e.payload.chatId);
     if (!c || c.exited) return;
     c.exited = true;
+    c.draft = false;
     c.status = null;
     c.unread = false;
     const code = e.payload.code == null ? "" : ` (code ${e.payload.code})`;
@@ -1220,6 +1615,7 @@ async function init() {
   S.hooks = await invoke<HooksStatus>("hooks_status").catch(() => null);
   S.projects = await invoke<RecentProject[]>("projects_list");
   S.perms = await invoke<PermRequest[]>("approvals_pending").catch(() => []);
+  await restoreChats();
   render();
   if (S.projects[0]) await switchProject(S.projects[0].path);
   void checkClaude();

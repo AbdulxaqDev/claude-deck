@@ -8,7 +8,7 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub const STATES: &[&str] = &["running", "waiting", "done", "idle", "clear"];
+pub const STATES: &[&str] = &["running", "waiting", "done", "rest", "idle", "clear"];
 
 /// Socket path: ~/.claude-deck/run/deck-<pid>.sock (short enough for sun_path).
 pub fn socket_path(home: &Path) -> PathBuf {
