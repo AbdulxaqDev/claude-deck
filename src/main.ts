@@ -1,4 +1,7 @@
 import "./styles.css";
+import { openAppearance, toggleLightDark } from "./appearance";
+import { initLayout, toggleSidebar } from "./layout";
+import { shortcutsPage } from "./keys";
 import { invoke, Channel } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ask, message } from "@tauri-apps/plugin-dialog";
@@ -14,6 +17,9 @@ import { collisionMessage, findCollisions, pastCard, proofLabel, proofTone, PROV
 import { important, openUnsaid } from "./unsaid";
 import { newsCount, newsPage, type Show } from "./whatsnew";
 import { ReviewPanel, type ChatSummary, type ReviewTarget } from "./review";
+import { Activity, type ActChat } from "./activity";
+import { SystemMonitor } from "./monitor";
+import { Notifier } from "./notify";
 import {
   Sidebar,
   type ChatStatus,
@@ -115,6 +121,7 @@ interface AppInfo {
 }
 
 // ---------------------------------------------------------------- state
+type View = "chat" | "inbox" | "today" | "news" | "keys" | "system";
 const S = {
   projects: [] as RecentProject[],
   current: null as RecentProject | null,
@@ -130,7 +137,7 @@ const S = {
   /** "Not now" on the hooks-update prompt, for this run. */
   hooksUpdateLater: false,
   info: null as AppInfo | null,
-  view: "chat" as "chat" | "inbox" | "today" | "news",
+  view: "chat" as View,
   perms: [] as PermRequest[],
   /** Transcript summaries by session id. */
   summaries: new Map<string, ChatSummary>(),
@@ -186,6 +193,9 @@ const sidebar = new Sidebar($("sidebar"), {
   openInbox: () => setView("inbox"),
   openToday: () => void openToday(),
   openNews: () => setView("news"),
+  openShortcuts: () => setView(S.view === "keys" ? "chat" : "keys"),
+  openThemes: () => showThemes(),
+  openSystem: () => setView(S.view === "system" ? "chat" : "system"),
   installUpdate: () => void installUpdate(),
   dismissUpdate: () => {
     updater.dismiss();
@@ -230,6 +240,35 @@ const review = new ReviewPanel($("review"), {
   dismissed: S.dismissed,
   dismiss: (ids) => markDone(ids),
   changedSince: (key, ms) => changedSince(key, ms),
+});
+
+// Running shells/agents per chat: strip, drawer, badges (activity.ts).
+const activity = new Activity($("main"), terminalsEl, {
+  chats: () => actChats(),
+  changed: () => render(),
+  open: (id) => {
+    activateChat(id);
+    focusActive();
+  },
+});
+function actChats(): ActChat[] {
+  const active = S.view === "chat" ? activeChat() : undefined;
+  return S.chats.map((c) => ({
+    id: c.id,
+    name: c.name,
+    project: c.project,
+    projectName: S.projects.find((p) => p.path === c.project)?.name ?? c.project.split("/").pop() ?? "",
+    sessionId: c.sessionId,
+    alive: !c.exited && !c.asleep,
+    active: c === active,
+  }));
+}
+// System monitor (sidebar strip + System page) and background notifications.
+const notifier = new Notifier((id) => openFromDesk(id));
+const monitor = new SystemMonitor({
+  open: () => setView(S.view === "system" ? "chat" : "system"),
+  notificationsOn: () => notifier.enabled,
+  setNotifications: (on) => (notifier.enabled = on),
 });
 
 // ---------------------------------------------------------------- helpers
@@ -359,6 +398,7 @@ function render() {
       tone: chatTone(c.sessionId),
       perm: hasPerm(c),
       collision: collisionNote(c.id),
+      activity: activity.badge(c.id),
     })).concat(
       S.external.map((e) => ({
         id: EXT + e.sessionId,
@@ -384,8 +424,9 @@ function render() {
     version: S.info?.version ?? "",
     newsCount: newsCount(S.info?.version ?? "", S.dismissed),
     inboxCount: S.chats.filter(needsAttention).length + S.collisions.length,
+    monitor: monitor.stripFor(S.view === "system"),
   });
-  const titles = { inbox: "Inbox", today: "Today", news: "What's new" } as const;
+  const titles = { inbox: "Inbox", today: "Today", news: "What's new", keys: "Shortcuts", system: "System" } as const;
   $("title-chat").textContent =
     S.view !== "chat"
       ? titles[S.view]
@@ -396,17 +437,20 @@ function render() {
           : S.current
             ? S.current.name
             : "Claude Deck";
-  $("title-path").textContent = S.view === "news" ? "" : S.view !== "chat" ? "All projects" : S.current ? S.current.path.replace(S.info?.home ?? "\0", "~") : "";
+  $("title-path").textContent = S.view === "news" || S.view === "keys" || S.view === "system" ? "" : S.view !== "chat" ? "All projects" : S.current ? S.current.path.replace(S.info?.home ?? "\0", "~") : "";
   renderEmpty(active || ext);
   renderPermBar(active);
   renderDesk();
+  activity.update(actChats().find((c) => c.active) ?? null);
   renderReviewButton();
   updateBadge();
   rememberChats();
 }
 
 // ---------------------------------------------------------------- views
-function setView(v: "chat" | "inbox" | "today" | "news") {
+function setView(v: View) {
+  // A different page starts at its top (the pages keep their scroll across re-renders).
+  if (v !== S.view) for (const s of $("desk-view").querySelectorAll<HTMLElement>(".desk-scroll")) s.scrollTop = 0;
   S.view = v;
   S.menuOpen = false;
   $("main").classList.toggle("desk-mode", v !== "chat");
@@ -422,7 +466,11 @@ function renderDesk() {
   if (S.view === "chat") return;
   // Don't rebuild under the user's fingers (a deny reason being typed).
   if (document.activeElement?.classList.contains("perm-reason") && el.contains(document.activeElement)) return;
-  if (S.view === "inbox") desk.renderInbox(deskChats(), S.perms, S.collisions, !!S.hooks?.enabled && !S.info?.statusSocketError);
+  if (S.view === "system") monitor.mount(el);
+  else if (S.view === "inbox") {
+    desk.renderInbox(deskChats(), S.perms, S.collisions, !!S.hooks?.enabled && !S.info?.statusSocketError);
+    activity.renderOverview(el.querySelector<HTMLElement>(".desk"));
+  } else if (S.view === "keys") desk.renderPage(shortcutsPage(() => showThemes()));
   else if (S.view === "news") {
     desk.renderPage(
       newsPage(S.info?.version ?? "", S.dismissed, {
@@ -440,6 +488,8 @@ function showFeature(where: Show) {
   if (where === "inbox") return setView("inbox");
   if (where === "today") return void openToday();
   if (where === "setup") return void openHooksModal();
+  if (where === "system" || where === "keys") return setView(where);
+  if (where === "themes") return showThemes();
   setView("chat");
   if (where !== "review") return;
   if (reviewTarget()) setReview(true);
@@ -799,6 +849,12 @@ function noticeStop(c: Chat, s: ChatSummary) {
     c.unread = !(c.term.isVisible && document.hasFocus());
     holdIfPending(c, "Claude stopped with an error");
   }
+}
+
+/** Notification text for a finished turn, e.g. "Finished · 3 files changed". */
+function finishedNote(c: Chat): string {
+  const step = stepLine(c.sessionId, "done");
+  return step ? `Finished · ${step.replace(/^Done · /, "")}` : "Finished";
 }
 
 /** Claude finished: send waiting messages or the next task, or say why not. */
@@ -1291,6 +1347,7 @@ async function spawnPty(chat: Chat, launch: Launch) {
     });
     chat.term.markSizeSent();
     chat.exited = false;
+    activity.started(chat.id);
   } catch (e) {
     chat.exited = true;
     chat.term.write(`\r\n\x1b[31mFailed to start: ${String(e)}\x1b[0m\r\n\x1b[2m[press Enter to retry]\x1b[0m\r\n`);
@@ -1614,6 +1671,25 @@ async function checkClaude() {
   b.hidden = false;
 }
 
+// ---------------------------------------------------------------- look & shortcuts
+function showThemes() {
+  openAppearance(() => {
+    render();
+    focusActive();
+  });
+}
+
+/** ⌘J: the next chat (any project) with a permission request, a question or an unread result. */
+function nextNeedingYou() {
+  const list = S.chats.filter(needsAttention);
+  if (!list.length) return toast("No chat needs you right now.");
+  const cur = activeChat();
+  const i = cur ? list.indexOf(cur) : -1;
+  const next = list[(i + 1) % list.length];
+  activateChat(next.id);
+  focusActive();
+}
+
 // ---------------------------------------------------------------- events
 function onMenu(id: string) {
   if (document.querySelector(".modal-back")) return;
@@ -1641,6 +1717,9 @@ function onMenu(id: string) {
     case "toggle_review":
       if (S.view === "chat" && reviewTarget()) setReview(!S.reviewOpen);
       break;
+    case "show_system":
+      setView(S.view === "system" ? "chat" : "system");
+      break;
     case "close_chat":
       if (active) void closeChat(active.id);
       else if (activeExternal() && S.current) {
@@ -1659,6 +1738,35 @@ function onMenu(id: string) {
     case "prev_chat":
       cycle(-1);
       break;
+    case "appearance":
+      showThemes();
+      break;
+    case "toggle_light_dark":
+      toast(`Theme: ${toggleLightDark().name}`);
+      break;
+    case "show_shortcuts":
+      setView(S.view === "keys" ? "chat" : "keys");
+      break;
+    case "toggle_sidebar":
+      toggleSidebar();
+      break;
+    case "find_chat":
+      if (S.view !== "chat") setView("chat");
+      if (S.current) sidebar.openFilter();
+      break;
+    case "rename_chat":
+      if (active) {
+        if (S.view !== "chat") setView("chat");
+        sidebar.rename(active.id);
+      }
+      break;
+    case "next_attention":
+      nextNeedingYou();
+      break;
+    case "focus_terminal":
+      if (S.view !== "chat") setView("chat");
+      focusActive();
+      break;
     case "select_all": {
       const a = document.activeElement;
       if (a instanceof HTMLInputElement) a.select();
@@ -1672,16 +1780,19 @@ function onMenu(id: string) {
 }
 
 async function init() {
+  initLayout(() => render());
   await listen<string>("menu", (e) => onMenu(e.payload));
   await listen<{ chatId: string; state: string }>("chat-state", (e) => {
     const c = chatById(e.payload.chatId);
     if (!c) return;
+    activity.poke(c.id);
     if (e.payload.state === "rest") {
       // Waiting for input without having finished: interrupted, or an error.
       if (c.status === "done" || c.status === "idle" || c.asks || c.menu) return;
       const stopped = c.status === "running";
       c.status = stopped || c.status === "waiting" ? "done" : "idle";
       if (stopped) holdIfPending(c, "Claude stopped before finishing");
+      if (stopped) notifier.note(c.id, "stopped", c.name, () => stepLine(c.sessionId, "idle") ?? "Stopped before finishing");
       scheduleSummary(c.project, c.sessionId, 300);
       render();
       return;
@@ -1689,6 +1800,7 @@ async function init() {
     if (e.payload.state === "asking") {
       // Deck normally gets the request a moment later. If not, it is in the terminal.
       c.status = "waiting";
+      notifier.note(c.id, "question", c.name, () => "Asks you something");
       const since = Date.now() - 1000;
       window.setTimeout(() => {
         if (c.requestMs < since && !c.asks && !c.exited) c.asks = 1;
@@ -1718,6 +1830,9 @@ async function init() {
     else if (s !== "done") c.unread = false;
     c.status = s;
     if (finished && pending) void onFinished(c);
+    if (s === "running") notifier.reset(c.id);
+    else if (s === "waiting") notifier.note(c.id, "question", c.name, () => "Asks you something");
+    else if (finished && !pending) notifier.note(c.id, "done", c.name, () => finishedNote(c));
     if (s === "waiting" || s === "done" || s === null) scheduleSummary(c.project, c.sessionId, 300);
     else scheduleSummary(c.project, c.sessionId, 2500);
     render();
@@ -1734,6 +1849,7 @@ async function init() {
       c.unread = false;
     }
     if (!document.hasFocus()) void getCurrentWindow().requestUserAttention(UserAttentionType.Informational).catch(() => {});
+    if (c) notifier.note(c.id, "permission", c.name, () => `Wants permission: ${p.summary || p.toolName}`);
     render();
   });
   await listen<string>("perm-gone", (e) => {
@@ -1757,6 +1873,7 @@ async function init() {
     c.unread = false;
     const code = e.payload.code == null ? "" : ` (code ${e.payload.code})`;
     c.term.write(`\r\n\x1b[2m[process exited${code}] — press Enter to restart\x1b[0m\r\n`);
+    if (e.payload.code) notifier.note(c.id, "stopped", c.name, () => `Claude Code exited${code}`);
     render();
   });
   await listen("history-changed", () => {

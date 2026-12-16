@@ -112,6 +112,12 @@ Claude Deck is built around that:
   in iTerm, Terminal, VS Code, tmux and so on appears under CHATS with a tag such as `iTerm`.
   Click it for a read-only live view of the conversation, or **Take over** to continue it
   inside Claude Deck.
+- **Themes**: 26 color themes (12 light, 14 dark) for the app and the terminals, with
+  live previews. Choose one, or **Match macOS** to switch between a light and a dark theme
+  with your Mac. Open them from **Themes** at the bottom of the sidebar or with ⌘,.
+  `node scripts/theme-contrast.mjs` checks every theme's contrast.
+- **Collapsible sidebar**: the button next to the window buttons (or ⌘B) folds the
+  sidebar into a slim rail of chat icons with their status. Drag its edge to resize it.
 - **Restart in place**: when the process in a chat exits, press Enter and it resumes the
   same session.
 - **Clean shutdown**: quitting kills every chat's process group.
@@ -196,13 +202,25 @@ npm run tauri build
 3. Switch chats with a click or ⌘1…9. Background chats keep running.
 4. Click an entry under **History** to resume an older session.
 
+Every shortcut is optional: each action is also a click away. **Help → Keyboard
+Shortcuts** (⌘/) shows the full list, including Claude Code's own keys.
+
 | Shortcut | Action |
 |---|---|
 | ⌘T | New chat (inline name prompt) |
+| ⌘R | Rename the current chat (or double-click it, or click ✎) |
 | ⌘W | Close current chat (asks first) |
 | ⌘O | Open project |
 | ⌘1 … ⌘9 | Switch to chat 1…9 |
 | ⌘⇧[ / ⌘⇧] | Previous / next chat |
+| ⌘J | Next chat that needs you (any project) |
+| ⌘K | Find a chat (type, ↑ ↓, Enter) |
+| ⌘L | Put the cursor back in the terminal |
+| ⌘I / ⌘D / ⌘E | Inbox / Today / Review |
+| ⌘B | Show or hide the sidebar |
+| ⌘, | Themes |
+| ⌘⇧L | Switch between your light and dark theme |
+| ⌘/ | Keyboard shortcuts |
 | ⌘C / ⌘V | Copy selection / paste |
 | ⌘A | Select all terminal text |
 | ⇧Enter or ⌥Enter | Newline in the Claude prompt |
@@ -210,6 +228,9 @@ npm run tauri build
 | ⌘-click | Open link |
 | Double-click a chat | Rename |
 | Enter (in an exited chat) | Restart and resume the session |
+
+The list lives in `src/shortcuts.ts`; a test checks it against the menu in
+`src-tauri/src/main.rs`.
 
 ## Chats running in other terminals
 
@@ -450,7 +471,7 @@ portable, but this hasn't been tested on other platforms.
 
 ## Roadmap
 
-- Resizable sidebar, light theme, font settings
+- Font settings
 - Search in terminal and in history
 - Drag to reorder chats; pin projects
 - Native notifications when a background chat needs you

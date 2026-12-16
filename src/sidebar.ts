@@ -3,6 +3,8 @@
 // goes through textContent — never innerHTML.
 
 import { clickable, h, keepFocus } from "./dom";
+import { icon } from "./icons";
+import { isCollapsed, resizeHandle, showRail, toggleSidebar } from "./layout";
 import type { UpdateState } from "./updater";
 
 export type ChatStatus = "running" | "waiting" | "done" | "idle" | null;
@@ -37,6 +39,8 @@ export interface ChatView {
   perm?: boolean;
   /** Another open chat changed the same file. */
   collision?: string | null;
+  /** Running shells/agents (activity.ts). */
+  activity?: { text: string; live: boolean; title: string } | null;
 }
 
 export type Editing = { kind: "new" } | { kind: "rename"; chatId: string } | null;
@@ -53,11 +57,14 @@ export interface SidebarModel {
   hooks: { enabled: boolean; partial: boolean; error: string | null } | null;
   showHooksPrompt: boolean;
   update: UpdateState;
-  view: "chat" | "inbox" | "today" | "news";
+  /** "chat", or the page shown instead (inbox, today, news, keys, …). */
+  view: string;
   version: string;
   /** New features the user hasn't checked yet. */
   newsCount: number;
   inboxCount: number;
+  /** The system monitor strip, shown above the footer (kept across rebuilds). */
+  monitor?: HTMLElement;
 }
 
 export interface SidebarActions {
@@ -77,6 +84,9 @@ export interface SidebarActions {
   openInbox(): void;
   openToday(): void;
   openNews(): void;
+  openShortcuts(): void;
+  openThemes(): void;
+  openSystem(): void;
   dismissHooksPrompt(): void;
   installUpdate(): void;
   dismissUpdate(): void;
@@ -105,6 +115,15 @@ export function statusIcon(c: { status: ChatStatus; unread: boolean; exited: boo
   return el;
 }
 
+/** Two letters for a chat or project icon: "Fix login" → "FL", "api" → "Ap". */
+export function initials(name: string): string {
+  const words = name.trim().split(/[\s_\-/.]+/).filter(Boolean);
+  if (!words.length) return "?";
+  const first = [...words[0]];
+  const s = words.length === 1 ? first.slice(0, 2).join("") : first[0] + [...words[1]][0];
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
 export class Sidebar {
   constructor(
     private root: HTMLElement,
@@ -119,16 +138,73 @@ export class Sidebar {
   }
 
   private menuOpen = false;
+  private last: SidebarModel | null = null;
+  /** Find chat (⌘K): a filter over chats and history. */
+  private filterOpen = false;
+  private filter = "";
+  private filterSel = 0;
+  private filterEl: HTMLInputElement | null = null;
 
   render(m: SidebarModel) {
+    this.last = m;
+    const f = this.filterEl;
+    const had = !!f && document.activeElement === f;
+    const sel = had ? [f.selectionStart, f.selectionEnd] : null;
     keepFocus(this.root, () => this.draw(m));
+    // The filter field is reused across redraws, so typing is never interrupted.
+    if (had && f && f.isConnected) {
+      f.focus();
+      if (sel) f.setSelectionRange(sel[0], sel[1]);
+    }
+  }
+
+  private redraw() {
+    if (this.last) this.render(this.last);
+  }
+
+  /** Rename a chat (⌘R). */
+  rename(id: string) {
+    this.a.startRename(id);
+  }
+
+  /** Open "Find chat" and put the cursor in it (⌘K). */
+  openFilter() {
+    this.filterOpen = true;
+    this.filterSel = 0;
+    this.redraw();
+    requestAnimationFrame(() => {
+      this.filterEl?.focus();
+      this.filterEl?.select();
+    });
+  }
+
+  private closeFilter() {
+    this.filterOpen = false;
+    this.filter = "";
+    this.filterSel = 0;
+    this.a.cancelEdit();
   }
 
   private draw(m: SidebarModel) {
     this.menuOpen = m.menuOpen;
     const r = this.root;
+    const rail = isCollapsed() && !m.editing && !this.filterOpen;
+    showRail(rail);
     r.replaceChildren();
     r.appendChild(h("div", "sb-drag")).setAttribute("data-tauri-drag-region", "");
+    const tog = r.appendChild(h("button", "sb-toggle"));
+    tog.type = "button";
+    tog.dataset.key = "sb-toggle";
+    const folded = isCollapsed();
+    tog.title = folded ? "Show sidebar (⌘B)" : "Hide sidebar (⌘B)";
+    tog.setAttribute("aria-label", folded ? "Show sidebar" : "Hide sidebar");
+    tog.setAttribute("aria-expanded", String(!folded));
+    tog.appendChild(icon("sidebar", 16));
+    tog.onclick = () => toggleSidebar();
+    if (rail) {
+      this.drawRail(m);
+      return;
+    }
 
     // Project switcher
     const proj = r.appendChild(h("div", "sb-project"));
@@ -145,21 +221,21 @@ export class Sidebar {
 
     const nav = r.appendChild(h("div", "sb-nav"));
     const inbox = nav.appendChild(h("div", `sb-item nav${m.view === "inbox" ? " active" : ""}`));
-    inbox.appendChild(h("span", "st nav-ico", "◉"));
+    inbox.appendChild(h("span", "st nav-ico")).appendChild(icon("inbox", 15));
     inbox.appendChild(h("span", "label", "Inbox"));
     if (m.inboxCount) inbox.appendChild(h("span", "attn", String(m.inboxCount)));
     inbox.appendChild(h("span", "meta", "⌘I"));
     inbox.title = "Everything that needs you, across all projects";
     clickable(inbox, "inbox", () => this.a.openInbox());
     const today = nav.appendChild(h("div", `sb-item nav${m.view === "today" ? " active" : ""}`));
-    today.appendChild(h("span", "st nav-ico", "◷"));
+    today.appendChild(h("span", "st nav-ico")).appendChild(icon("clock", 15));
     today.appendChild(h("span", "label", "Today"));
     today.appendChild(h("span", "meta", "⌘D"));
     today.title = "What Claude did today, per project";
     clickable(today, "today", () => this.a.openToday());
     if (m.newsCount || m.view === "news") {
       const news = nav.appendChild(h("div", `sb-item nav${m.view === "news" ? " active" : ""}`));
-      news.appendChild(h("span", "st nav-ico", "✦"));
+      news.appendChild(h("span", "st nav-ico")).appendChild(icon("sparkle", 15));
       news.appendChild(h("span", "label", "What's new"));
       if (m.newsCount) news.appendChild(h("span", "meta", `${m.newsCount} to try`));
       news.title = "What this version added, and how to try it";
@@ -171,9 +247,27 @@ export class Sidebar {
       // CHATS
       const sec = scroll.appendChild(h("div", "sb-section"));
       sec.appendChild(h("span", "grow", "CHATS"));
-      const plus = sec.appendChild(h("button", undefined, "+"));
+      const find = sec.appendChild(h("button", this.filterOpen ? "on" : undefined));
+      find.type = "button";
+      find.dataset.key = "sb-find";
+      find.title = "Find a chat (⌘K)";
+      find.setAttribute("aria-label", "Find a chat");
+      find.appendChild(icon("search", 14));
+      find.onclick = () => (this.filterOpen ? this.closeFilter() : this.openFilter());
+      const plus = sec.appendChild(h("button"));
+      plus.type = "button";
+      plus.dataset.key = "sb-plus";
       plus.title = "New chat (⌘T)";
+      plus.setAttribute("aria-label", "New chat");
+      plus.appendChild(icon("plus", 15));
       plus.onclick = () => this.a.startNewChat();
+      if (this.filterOpen) {
+        this.drawFiltered(m, scroll);
+        if (m.monitor) r.appendChild(m.monitor);
+        this.drawFooter(m, r);
+        r.appendChild(resizeHandle());
+        return;
+      }
       m.chats.forEach((c, i) => scroll.appendChild(this.chatRow(m, c, i)));
       if (m.editing?.kind === "new") {
         const row = scroll.appendChild(h("div", "sb-item"));
@@ -181,7 +275,7 @@ export class Sidebar {
         row.appendChild(this.input(m, "Name (optional), then Enter"));
       } else {
         const add = scroll.appendChild(h("div", "sb-item sb-new"));
-        add.appendChild(h("span", "st", "+"));
+        add.appendChild(h("span", "st")).appendChild(icon("plus", 14));
         add.appendChild(h("span", "label", "New chat"));
         add.appendChild(h("span", "meta", "⌘T"));
         clickable(add, "new", () => this.a.startNewChat());
@@ -200,7 +294,13 @@ export class Sidebar {
       }
     }
 
-    // Footer: status-hooks state
+    if (m.monitor) r.appendChild(m.monitor);
+    this.drawFooter(m, r);
+    r.appendChild(resizeHandle());
+  }
+
+  private drawFooter(m: SidebarModel, r: HTMLElement) {
+    // Footer: updates, hooks prompt, themes and shortcuts, status-hooks state
     const f = r.appendChild(h("div", "sb-footer"));
     this.updateBanner(f, m.update);
     if (m.showHooksPrompt && m.hooks && !m.hooks.enabled) {
@@ -220,6 +320,21 @@ export class Sidebar {
       const no = row.appendChild(h("button", "btn", "Not now"));
       no.onclick = () => this.a.dismissHooksPrompt();
     }
+    const tools = f.appendChild(h("div", "row sb-tools"));
+    const th = tools.appendChild(h("button", "sb-tool"));
+    th.type = "button";
+    th.dataset.key = "sb-themes";
+    th.title = "Choose a color theme (⌘,)";
+    th.appendChild(icon("contrast", 14));
+    th.append("Themes");
+    th.onclick = () => this.a.openThemes();
+    const ks = tools.appendChild(h("button", `sb-tool${m.view === "keys" ? " on" : ""}`));
+    ks.type = "button";
+    ks.dataset.key = "sb-keys";
+    ks.title = "All keyboard shortcuts (⌘/)";
+    ks.appendChild(icon("keyboard", 14));
+    ks.append("Shortcuts");
+    ks.onclick = () => this.a.openShortcuts();
     const row = f.appendChild(h("div", "row"));
     const state = !m.hooks ? "off" : m.hooks.error ? "err" : m.hooks.enabled ? "on" : "off";
     row.appendChild(h("span", `dot ${state}`));
@@ -274,6 +389,153 @@ export class Sidebar {
     }
   }
 
+  /** Collapsed sidebar: a slim rail of icons. Everything still works by click. */
+  private drawRail(m: SidebarModel) {
+    const r = this.root;
+    const proj = r.appendChild(h("div", "sb-project rail-proj"));
+    const pb = proj.appendChild(h("button", "rail-btn rail-avatar", initials(m.current?.name ?? "")));
+    pb.type = "button";
+    pb.dataset.key = "rail-proj";
+    pb.title = m.current ? `${m.current.name}\n${m.current.path}\nClick to switch project` : "Open a project";
+    pb.setAttribute("aria-label", m.current ? `Project ${m.current.name}` : "Open a project");
+    pb.onclick = () => (m.current || m.projects.length ? this.a.toggleMenu(!m.menuOpen) : this.a.openProject());
+    if (m.otherAttention > 0) pb.appendChild(h("span", "rail-badge", String(m.otherAttention))).title = "Chats in other projects need attention";
+    if (m.menuOpen) proj.appendChild(this.projectMenu(m));
+
+    const btn = (parent: HTMLElement, key: string, ico: string, tip: string, active: boolean, fn: () => void, badge?: number) => {
+      const b = parent.appendChild(h("div", `rail-btn${active ? " active" : ""}`));
+      b.appendChild(icon(ico, 17));
+      b.title = tip;
+      b.setAttribute("aria-label", tip);
+      if (badge) b.appendChild(h("span", "rail-badge", String(badge)));
+      clickable(b, key, fn);
+      return b;
+    };
+    const nav = r.appendChild(h("div", "rail-nav"));
+    btn(nav, "inbox", "inbox", "Inbox (⌘I)", m.view === "inbox", () => this.a.openInbox(), m.inboxCount);
+    btn(nav, "today", "clock", "Today (⌘D)", m.view === "today", () => this.a.openToday());
+    if (m.newsCount || m.view === "news") {
+      const news = btn(nav, "news", "sparkle", "What's new", m.view === "news", () => this.a.openNews(), m.newsCount);
+      // Features to try are not urgent: no red badge like the Inbox.
+      news.querySelector(".rail-badge")?.classList.add("soft");
+    }
+
+    const sc = r.appendChild(h("div", "rail-scroll"));
+    if (m.current) {
+      m.chats.forEach((c, i) => sc.appendChild(this.railChat(m, c, i)));
+      const add = sc.appendChild(h("div", "rail-btn rail-new"));
+      add.appendChild(icon("plus", 17));
+      add.title = "New chat (⌘T)";
+      add.setAttribute("aria-label", "New chat");
+      clickable(add, "new", () => this.a.startNewChat());
+    }
+
+    const foot = r.appendChild(h("div", "rail-foot"));
+    if (m.update.kind !== "none") {
+      const u = btn(foot, "rail-update", "sparkle", "Update available: show it", false, () => toggleSidebar());
+      u.classList.add("accent");
+    }
+    btn(foot, "rail-system", "monitor", "System monitor (⌘⇧M)", m.view === "system", () => this.a.openSystem());
+    btn(foot, "sb-themes", "contrast", "Themes (⌘,)", false, () => this.a.openThemes());
+    btn(foot, "sb-keys", "keyboard", "Shortcuts (⌘/)", m.view === "keys", () => this.a.openShortcuts());
+    const state = !m.hooks ? "off" : m.hooks.error ? "err" : m.hooks.enabled ? "on" : "off";
+    const st = foot.appendChild(h("div", "rail-btn rail-status"));
+    st.appendChild(h("span", `dot ${state}`));
+    st.title = (state === "on" ? "Live status on" : state === "err" ? "Live status: problem" : "Live status off") + " · Setup";
+    clickable(st, "rail-setup", () => this.a.openHooks());
+  }
+
+  private railChat(m: SidebarModel, c: ChatView, i: number): HTMLElement {
+    const b = h("div", `rail-btn rail-chat${c.active && m.view === "chat" ? " active" : ""}${c.unread ? " unread" : ""}${c.exited ? " exited" : ""}`);
+    b.appendChild(h("span", "rail-initials", initials(c.name)));
+    b.appendChild(c.perm ? h("span", "st st-waiting") : statusIcon(c));
+    const what = c.perm ? "Needs permission" : c.step;
+    b.title = [c.name, what, c.tag ? `Running in ${c.tag}` : "", i < 9 ? `⌘${i + 1}` : ""].filter(Boolean).join("\n");
+    b.setAttribute("aria-label", c.name);
+    clickable(b, c.id, () => this.a.selectChat(c.id));
+    return b;
+  }
+
+  /** "Find chat": the chats (and saved sessions) whose name matches. */
+  private drawFiltered(m: SidebarModel, scroll: HTMLElement) {
+    let inp = this.filterEl;
+    if (!inp) {
+      inp = this.filterEl = h("input", "sb-input sb-filter");
+      inp.placeholder = "Find a chat…";
+      inp.spellcheck = false;
+      inp.maxLength = 80;
+      inp.setAttribute("aria-label", "Find a chat");
+      inp.oninput = () => {
+        this.filter = this.filterEl!.value;
+        this.filterSel = 0;
+        this.redraw();
+      };
+      inp.onblur = () => {
+        // An empty search closes when you click away (after any click on a row).
+        window.setTimeout(() => {
+          if (this.filterOpen && !this.filter.trim() && document.activeElement !== this.filterEl) {
+            this.filterOpen = false;
+            this.filterSel = 0;
+            this.redraw();
+          }
+        }, 200);
+      };
+      inp.onkeydown = (e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          this.closeFilter();
+        } else if (e.key === "Enter") {
+          e.preventDefault();
+          this.picks[this.filterSel]?.();
+        } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+          e.preventDefault();
+          const n = this.picks.length;
+          if (n) this.filterSel = (this.filterSel + (e.key === "ArrowDown" ? 1 : n - 1)) % n;
+          this.redraw();
+        }
+      };
+    }
+    inp.value = this.filter;
+    const box = scroll.appendChild(h("div", "sb-filter-row"));
+    box.appendChild(inp);
+    const q = this.filter.trim().toLowerCase();
+    const has = (s: string | null | undefined) => !!s && s.toLowerCase().includes(q);
+    const chats = m.chats.map((c, i) => ({ c, i })).filter(({ c }) => !q || has(c.name) || has(c.step) || has(c.tag));
+    const hist = q ? m.history.filter((s) => has(s.title)) : [];
+    const pick = (fn: () => void) => () => {
+      this.filterOpen = false;
+      this.filter = "";
+      this.filterSel = 0;
+      fn();
+    };
+    this.picks = [];
+    for (const { c, i } of chats) {
+      const go = pick(() => this.a.selectChat(c.id));
+      const row = scroll.appendChild(this.chatRow(m, c, i));
+      if (this.picks.length === this.filterSel) row.classList.add("kbd-sel");
+      clickable(row, c.id, go);
+      this.picks.push(go);
+    }
+    if (hist.length) {
+      const hs = scroll.appendChild(h("div", "sb-section"));
+      hs.appendChild(h("span", "grow", "HISTORY"));
+      for (const s of hist) {
+        const go = pick(() => this.a.openHistory(s));
+        const row = scroll.appendChild(h("div", "sb-item history"));
+        if (this.picks.length === this.filterSel) row.classList.add("kbd-sel");
+        row.title = `${s.title}\nResume session ${s.sessionId}`;
+        row.appendChild(h("span", "label", s.title));
+        row.appendChild(h("span", "meta", relTime(s.mtimeMs)));
+        clickable(row, `h:${s.sessionId}`, go);
+        this.picks.push(go);
+      }
+    }
+    if (!this.picks.length) scroll.appendChild(h("div", "sb-empty", q ? `Nothing matches “${this.filter.trim()}”` : "No chats yet"));
+    else scroll.appendChild(h("div", "sb-empty sb-hint", "Enter opens · ↑ ↓ choose · Esc closes"));
+  }
+
+  private picks: (() => void)[] = [];
+
   private projectMenu(m: SidebarModel): HTMLElement {
     const menu = h("div", "sb-menu");
     for (const p of m.projects) {
@@ -309,11 +571,18 @@ export class Sidebar {
       return row;
     }
     const tip = [c.name, c.step, i < 9 ? `⌘${i + 1}` : ""].filter(Boolean).join("\n");
-    row.title = `${tip}\nDouble-click to rename`;
+    row.title = `${tip}\nDouble-click or ✎ to rename`;
     const text = row.appendChild(h("span", "label"));
     text.appendChild(h("span", "name", c.name));
     if (c.perm) text.appendChild(h("span", "step perm-note", "Needs permission"));
     else if (c.step) text.appendChild(h("span", "step", c.step));
+    if (c.activity) {
+      const act = text.appendChild(h("span", "act-line"));
+      act.appendChild(h("span", `act-dot${c.activity.live ? " live" : ""}`));
+      act.appendChild(h("span", "act-line-text", c.activity.text));
+      act.title = c.activity.title;
+      row.classList.add("two");
+    }
     if (c.collision) row.appendChild(h("span", "warn-ico", "⚠")).title = c.collision;
     if (c.tag) {
       row.title = `${tip}\nRunning in ${c.tag} — read-only live view`;
@@ -323,9 +592,20 @@ export class Sidebar {
       clickable(row, c.id, () => this.a.selectChat(c.id));
       return row;
     }
-    const x = row.appendChild(h("button", "close", "×"));
+    const ren = row.appendChild(h("button", "close rename"));
+    ren.type = "button";
+    ren.title = c.active ? "Rename (⌘R)" : "Rename";
+    ren.setAttribute("aria-label", `Rename ${c.name}`);
+    ren.appendChild(icon("pencil", 13));
+    ren.onclick = (e) => {
+      e.stopPropagation();
+      this.a.startRename(c.id);
+    };
+    const x = row.appendChild(h("button", "close"));
+    x.type = "button";
     x.title = "Close chat (⌘W)";
     x.setAttribute("aria-label", `Close ${c.name}`);
+    x.appendChild(icon("close", 13));
     x.onclick = (e) => {
       e.stopPropagation();
       this.a.closeChat(c.id);

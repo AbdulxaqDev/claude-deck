@@ -1,0 +1,95 @@
+/* System monitor: sidebar strip and System page. Colors only from theme
+   variables; the chart and temperature colors can be set by a theme with
+   --chart-cpu, --chart-gpu, --chart-mem, --chart-net-down, --chart-net-up,
+   --mem-wired, --mem-compressed, --mem-cached, --temp-cool, --temp-warm, --temp-hot. */
+
+/* ---------- sidebar strip ---------- */
+.mon-strip { flex: none; margin: 0 8px 8px; padding: 7px 9px 8px; border: 1px solid var(--border); border-radius: 8px; transition: background .15s; }
+.mon-strip:hover { background: var(--bg-hover); }
+.mon-strip.active { background: var(--bg-active); }
+.mon-strip:focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
+.mon-strip-head { display: flex; align-items: center; gap: 6px; font-size: 10px; font-weight: 600; letter-spacing: .06em; color: var(--fg-faint); margin-bottom: 5px; }
+.mon-strip-head .grow { flex: 1; }
+.mon-strip-temp { font-weight: 600; letter-spacing: 0; font-variant-numeric: tabular-nums; }
+.mon-tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(0, 1.3fr); gap: 7px; } /* NET ("↓2.8M") is the widest value */
+.mon-tile { min-width: 0; }
+.mon-tile-top { display: flex; flex-direction: column; white-space: nowrap; line-height: 1.25; }
+.mon-tile .k { color: var(--fg-faint); font-size: 9px; font-weight: 600; letter-spacing: .05em; }
+.mon-tile .v { color: var(--fg); font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; }
+.mon-spark { display: block; width: 100%; height: 18px; margin-top: 3px; }
+
+/* line colors (read by the canvas code through `color`) */
+.mc-cpu { color: var(--chart-cpu, #6ea8fe); }
+.mc-gpu { color: var(--chart-gpu, #b48cf2); }
+.mc-mem { color: var(--chart-ram, #4fc4b0); }
+.mc-net-down { color: var(--chart-net, #5ac8fa); }
+.sys-color-up, .sys-up { color: var(--chart-net-up, var(--accent)); }
+
+/* ---------- System page ---------- */
+.sys { max-width: 980px; }
+.sys .desk-sub { margin-bottom: 16px; }
+.sys-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+@media (max-width: 860px) { .sys-grid { grid-template-columns: minmax(0, 1fr); } }
+.sys-card { border: 1px solid var(--border); background: var(--bg-sidebar); border-radius: 12px; padding: 14px 16px 14px; min-width: 0; }
+.sys-wide { margin-top: 12px; }
+.sys-card-head { display: flex; align-items: baseline; gap: 10px; }
+.sys-label { flex: 1; color: var(--fg-dim); font-size: 12px; font-weight: 600; letter-spacing: .02em; }
+.sys-value { font-size: 26px; font-weight: 600; line-height: 1.1; font-variant-numeric: tabular-nums; color: var(--fg); letter-spacing: -.01em; }
+.sys-up { font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.sys-sub { color: var(--fg-faint); font-size: 12px; margin-top: 3px; min-height: 17px; font-variant-numeric: tabular-nums; }
+.sys-chart { display: block; width: 100%; height: 92px; margin-top: 10px; outline: 0 solid var(--border); }
+.sys-note { color: var(--fg-faint); font-size: 11px; margin: 6px 0 0; }
+
+/* per-core bars */
+.sys-cores { display: flex; gap: 3px; height: 34px; margin-top: 12px; align-items: flex-end; }
+.sys-core { flex: 1; height: 100%; border-radius: 3px; background: var(--bg-hover); display: flex; align-items: flex-end; overflow: hidden; }
+.sys-core .fill { width: 100%; border-radius: 3px; background: var(--chart-cpu, #6ea8fe); transition: height .5s ease; }
+
+/* memory */
+.sys-level { font-weight: 600; }
+.sys-level.normal { color: var(--green); }
+.sys-level.warn { color: var(--temp-warm, #e8b04b); }
+.sys-level.critical { color: var(--red); }
+.sys-membar { display: flex; height: 10px; border-radius: 5px; overflow: hidden; background: var(--bg-hover); margin-top: 12px; }
+.sys-membar .seg { height: 100%; transition: width .5s ease; }
+.sys-membar .seg + .seg { border-left: 1px solid var(--bg-sidebar); }
+.mm-app { background: var(--chart-ram, #4fc4b0); }
+.mm-wired { background: var(--warning, #e8b04b); }
+.mm-compressed { background: var(--chart-gpu, #b48cf2); }
+.mm-cached { background: var(--mem-cached, var(--fg-faint)); opacity: .45; }
+.sys-legend { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 7px; font-size: 11px; color: var(--fg-dim); font-variant-numeric: tabular-nums; }
+.sys-legend .item { display: inline-flex; align-items: center; gap: 5px; }
+.sys-legend .dot { width: 7px; height: 7px; border-radius: 50%; }
+
+/* temperatures */
+.sys-temps { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; margin-top: 10px; }
+.sys-temp { background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; }
+.sys-temp-name { color: var(--fg-dim); font-size: 12px; }
+.sys-temp-value { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.2; transition: color .6s; }
+.sys-temp-value.cool, .mon-strip-temp.cool { color: var(--temp-cool, var(--green)); }
+.sys-temp-value.warm, .mon-strip-temp.warm { color: var(--temp-warm, #e8b04b); }
+.sys-temp-value.hot, .mon-strip-temp.hot { color: var(--temp-hot, var(--red)); }
+.sys-temp .sys-note { margin-top: 0; min-height: 15px; }
+.sys-gauge { height: 4px; border-radius: 2px; background: var(--bg-hover); margin-top: 8px; overflow: hidden; }
+.sys-gauge .fill { height: 100%; border-radius: 2px; background: var(--temp-cool, var(--green)); transition: width .6s ease, background .6s; }
+
+/* processes */
+.sys-proc-cols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; margin-top: 10px; }
+@media (max-width: 860px) { .sys-proc-cols { grid-template-columns: minmax(0, 1fr); } }
+.sys-col-title { color: var(--fg-faint); font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; margin-bottom: 4px; }
+.sys-procs { display: flex; flex-direction: column; gap: 2px; }
+.sys-proc { position: relative; display: flex; align-items: center; gap: 8px; padding: 4px 8px; border-radius: 6px; font-size: 12px; overflow: hidden; }
+.sys-proc .bar { position: absolute; left: 0; top: 0; bottom: 0; background: var(--bg-hover); border-radius: 6px; z-index: 0; transition: width .5s ease; }
+.sys-proc > span { position: relative; z-index: 1; }
+.sys-proc .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg); }
+.sys-proc .pid { color: var(--fg-faint); font-size: 11px; font-variant-numeric: tabular-nums; }
+.sys-proc .val { width: 64px; text-align: right; color: var(--fg-dim); font-variant-numeric: tabular-nums; }
+
+/* settings */
+.sys-setting { display: flex; align-items: center; gap: 14px; margin-top: 8px; }
+.sys-setting .grow { flex: 1; }
+.sys-switch { flex: none; width: 36px; height: 20px; border-radius: 10px; background: var(--bg-active); border: 1px solid var(--border); position: relative; transition: background .2s; }
+.sys-switch .knob { position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: var(--fg-dim); transition: left .2s, background .2s; }
+.sys-switch.on { background: var(--accent); border-color: var(--accent); }
+.sys-switch.on .knob { left: 18px; background: var(--bg); }
+.sys-switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

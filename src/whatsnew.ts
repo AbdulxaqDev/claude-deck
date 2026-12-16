@@ -2,7 +2,7 @@
 // Add an entry here for every user-visible feature (newest version first).
 import { h } from "./dom";
 
-export type Show = "inbox" | "today" | "review" | "setup" | "newChat" | "start";
+export type Show = "inbox" | "today" | "review" | "setup" | "newChat" | "start" | "system" | "keys" | "themes";
 
 interface Feature {
   /** Stable: remembers what the user has checked. */
@@ -20,6 +20,55 @@ interface Version {
 }
 
 const VERSIONS: Version[] = [
+  {
+    version: "0.7.0",
+    features: [
+      {
+        id: "system-monitor",
+        title: "System monitor",
+        what: "See how hard your Mac works while you run models: CPU, GPU, memory, network and temperatures, plus the apps that use the most.",
+        steps: ["Look at the small SYSTEM box at the bottom of the sidebar.", "Click it (or press ⌘⇧M) to open the System page."],
+        show: "system",
+      },
+      {
+        id: "running-now",
+        title: "See what Claude runs in the background",
+        what: "Background shells, agents, monitors and timers appear above the chat. Click one to see its live output.",
+        steps: [
+          "In a chat, ask Claude: “Run `sleep 60 && echo done` in the background, and start an agent to list the files.”",
+          "Look at the Running strip above the terminal and click a card.",
+          "Open the Inbox to see everything running in all chats.",
+        ],
+      },
+      {
+        id: "notifications",
+        title: "Mac notifications",
+        what: "When Deck is in the background, your Mac tells you when a chat finishes, asks something or needs permission. Click it to open that chat.",
+        steps: ["Give a chat a task, then switch to another app.", "Wait for the notification. If macOS asks, click Allow.", "You can turn it off on the System page."],
+        show: "system",
+      },
+      {
+        id: "themes",
+        title: "26 themes",
+        what: "Light and dark themes for the whole app and the chats, or follow your Mac's light/dark setting.",
+        steps: ["Click Themes at the bottom of the sidebar (or press ⌘,).", "Click a card to try it."],
+        show: "themes",
+      },
+      {
+        id: "sidebar-fold",
+        title: "Fold and resize the sidebar",
+        what: "Fold the sidebar into a slim bar of chat icons, or drag its edge to make it wider.",
+        steps: ["Click the sidebar button next to the window buttons (or press ⌘B).", "Drag the right edge of the sidebar. Double-click the edge to reset."],
+      },
+      {
+        id: "shortcuts-page",
+        title: "Shortcuts page, find a chat, rename button",
+        what: "All keys on one page. New: ⌘K finds a chat, ⌘J jumps to the next chat that needs you, ✎ renames a chat.",
+        steps: ["Click Shortcuts at the bottom of the sidebar (or press ⌘/).", "Move the mouse over a chat and click ✎ to rename it."],
+        show: "keys",
+      },
+    ],
+  },
   {
     version: "0.5.0",
     features: [

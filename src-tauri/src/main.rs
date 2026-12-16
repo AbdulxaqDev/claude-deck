@@ -1,16 +1,20 @@
 // Prevents an additional console window on Windows in release; harmless on macOS.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod activity;
 mod approvals;
 mod external;
 mod fsutil;
 mod history;
 mod hooks;
 mod insight;
+#[cfg(test)]
+mod menu_keys;
 mod projects;
 mod proof;
 mod pty;
 mod state_sock;
+mod sysmon;
 mod transcript;
 mod unsaid;
 mod validate;
@@ -753,6 +757,8 @@ fn build_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
         |id: &str, label: &str, accel: &str| MenuItem::with_id(app, id, label, true, Some(accel));
     let app_menu = SubmenuBuilder::new(app, "Claude Deck")
         .about(None)
+        .separator()
+        .item(&item("appearance", "Themes…", "CmdOrCtrl+,")?)
         .item(&MenuItem::with_id(
             app,
             "whats_new",
@@ -778,6 +784,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
         .build()?;
     let file = SubmenuBuilder::new(app, "File")
         .item(&item("new_chat", "New Chat", "CmdOrCtrl+T")?)
+        .item(&item("rename_chat", "Rename Chat…", "CmdOrCtrl+R")?)
         .item(&item("open_project", "Open Project…", "CmdOrCtrl+O")?)
         .separator()
         .item(&item("close_chat", "Close Chat", "CmdOrCtrl+W")?)
@@ -791,6 +798,13 @@ fn build_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
     let mut chats = SubmenuBuilder::new(app, "Chats")
         .item(&item("prev_chat", "Previous Chat", "CmdOrCtrl+Shift+[")?)
         .item(&item("next_chat", "Next Chat", "CmdOrCtrl+Shift+]")?)
+        .item(&item(
+            "next_attention",
+            "Next Chat That Needs You",
+            "CmdOrCtrl+J",
+        )?)
+        .item(&item("find_chat", "Find Chat…", "CmdOrCtrl+K")?)
+        .item(&item("focus_terminal", "Type in Chat", "CmdOrCtrl+L")?)
         .separator();
     for i in 1..=9 {
         chats = chats.item(&item(
@@ -804,14 +818,29 @@ fn build_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
         .item(&item("show_inbox", "Inbox", "CmdOrCtrl+I")?)
         .item(&item("show_today", "Today", "CmdOrCtrl+D")?)
         .item(&item("toggle_review", "Review Changes", "CmdOrCtrl+E")?)
+        .separator()
+        .item(&item("show_system", "System Monitor", "CmdOrCtrl+Shift+M")?)
+        .item(&item("toggle_sidebar", "Show/Hide Sidebar", "CmdOrCtrl+B")?)
+        .item(&item(
+            "toggle_light_dark",
+            "Switch Light/Dark",
+            "CmdOrCtrl+Shift+L",
+        )?)
         .build()?;
     let window = SubmenuBuilder::new(app, "Window")
         .minimize()
         .maximize()
         .fullscreen()
         .build()?;
+    let help = SubmenuBuilder::new(app, "Help")
+        .item(&item(
+            "show_shortcuts",
+            "Keyboard Shortcuts",
+            "CmdOrCtrl+/",
+        )?)
+        .build()?;
     MenuBuilder::new(app)
-        .items(&[&app_menu, &file, &edit, &view, &chats, &window])
+        .items(&[&app_menu, &file, &edit, &view, &chats, &window, &help])
         .build()
 }
 
@@ -824,6 +853,8 @@ fn main() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_notification::init())
+        .manage(sysmon::Monitor::default())
         .setup(|app| {
             let handle = app.handle().clone();
             let home = std::env::var_os("HOME")
@@ -930,6 +961,10 @@ fn main() {
             chat_summary,
             chat_changes,
             day_recap,
+            // Running shells/agents (activity.rs)
+            activity::chat_activity,
+            activity::activity_output,
+            sysmon::sysmon_sample,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Claude Deck");

@@ -1,6 +1,6 @@
 [package]
 name = "claude-deck"
-version = "0.6.0"
+version = "0.7.0"
 description = "Multi-chat sidebar desktop app for Claude Code (macOS)"
 authors = ["AbdulxaqDev"]
 license = "GPL-3.0-only"
@@ -17,6 +17,7 @@ tauri-plugin-dialog = "2.8"
 tauri-plugin-opener = "2.7"
 tauri-plugin-updater = "2.14"
 tauri-plugin-process = "2.4"
+tauri-plugin-notification = "2.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
 portable-pty = "0.9"

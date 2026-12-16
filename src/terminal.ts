@@ -32,6 +32,18 @@ export const THEME: ITheme = {
   brightWhite: "#ffffff",
 };
 
+// The theme for new terminals; appearance.ts replaces it (setTerminalTheme).
+let currentTheme: ITheme = THEME;
+let currentMinContrast = 1;
+const allTerminals = new Set<ChatTerminal>();
+
+/** Recolor every open terminal (and the ones created later). */
+export function setTerminalTheme(theme: ITheme, minContrast: number) {
+  currentTheme = theme;
+  currentMinContrast = minContrast;
+  for (const t of allTerminals) t.setTheme(theme, minContrast);
+}
+
 // Browsers cap live WebGL contexts (~16). Keep GPU renderers only for the most
 // recently shown terminals; others fall back to the DOM renderer while hidden.
 const MAX_GL = 6;
@@ -71,7 +83,8 @@ export class ChatTerminal {
       fontFamily: 'ui-monospace, "SF Mono", Menlo, Monaco, monospace',
       fontSize: 13,
       lineHeight: 1.0,
-      theme: THEME,
+      theme: currentTheme,
+      minimumContrastRatio: currentMinContrast,
       cursorBlink: true,
       scrollback: 10000,
       allowProposedApi: true,
@@ -94,6 +107,13 @@ export class ChatTerminal {
     this.term.onData((d) => hooks.onInput(d, false));
     this.term.onBinary((d) => hooks.onInput(d, true));
     this.term.open(this.el);
+    allTerminals.add(this);
+  }
+
+  /** Live theme change; the renderers redraw on their own. */
+  setTheme(theme: ITheme, minContrast: number) {
+    this.term.options.theme = theme;
+    this.term.options.minimumContrastRatio = minContrast;
   }
 
   /** macOS-style editing keys that iTerm users expect. Return false = handled. */
@@ -206,6 +226,7 @@ export class ChatTerminal {
   }
 
   dispose() {
+    allTerminals.delete(this);
     this.dropGl();
     this.term.dispose();
     this.el.remove();

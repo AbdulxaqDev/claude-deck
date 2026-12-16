@@ -127,7 +127,7 @@ fn one_line(s: &str, max: usize) -> String {
 
 /// RFC 3339 timestamp ("2026-01-02T03:04:05.678Z", or with a ±hh:mm offset)
 /// to Unix milliseconds.
-fn parse_rfc3339_ms(s: &str) -> Option<u64> {
+pub(crate) fn parse_rfc3339_ms(s: &str) -> Option<u64> {
     let b = s.as_bytes();
     let num = |from: usize, len: usize| -> Option<i64> {
         let d = b.get(from..from + len)?;

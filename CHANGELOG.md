@@ -4,6 +4,24 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.7.0] - 2026-12-16
+
+### Added
+- **System monitor**: live CPU (per core), GPU, memory and pressure, network and
+  temperatures (CPU, GPU, chip, SSD, battery) in a small sidebar strip and a full System page
+  (⌘⇧M) with one-minute charts and the busiest apps. No root needed; it samples only while
+  visible.
+- **Running now**: background shells, agents, monitors and scheduled wakeups of each chat
+  appear above the terminal, with live output in a side panel, badges in the sidebar and a
+  "Running now" section in the Inbox.
+- **Mac notifications** when a chat finishes, asks something or needs permission while Deck
+  is in the background. Can be turned off on the System page.
+- **26 themes** (12 light, 14 dark) for the app and terminals, plus "Match macOS".
+- **Shortcuts page** (⌘/), find a chat (⌘K), next chat that needs you (⌘J), rename (⌘R or ✎),
+  focus the chat (⌘L), switch light/dark (⌘⇧L).
+- **Collapsible sidebar** (⌘B) that folds into a slim bar of chat icons, and can be resized
+  by dragging its edge.
+
 ## [0.6.0] - 2026-12-12
 
 ### Added
