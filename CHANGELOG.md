@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.7.1] - 2026-12-18
+
+### Fixed
+- macOS no longer forgets folder permissions (Documents, Desktop, …) after each update, which
+  made Claude fail with "Operation not permitted" mid-task. The app is now signed with the
+  project's own certificate instead of a per-build ad-hoc signature. You may need to allow
+  access once more after this update.
+- A red bar explains how to allow access if macOS still blocks the project folder.
+- The window buttons, the sidebar toggle and the top bar are aligned, also with the sidebar
+  folded.
+
 ## [0.7.0] - 2026-12-16
 
 ### Added

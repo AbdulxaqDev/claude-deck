@@ -1067,6 +1067,7 @@ async function switchProject(path: string) {
   void refreshHistory();
   void refreshExternal();
   refreshProjectSummaries();
+  void checkFolderAccess();
   focusActive();
 }
 
@@ -1654,6 +1655,40 @@ async function checkForUpdatesManually() {
   focusActive();
 }
 
+// ---------------------------------------------------------------- folder access
+// macOS can block Deck (and every chat it starts) from Documents, Desktop or
+// Downloads. Then Claude fails with "Operation not permitted" mid-task.
+let accessTimer = 0;
+async function checkFolderAccess() {
+  clearTimeout(accessTimer);
+  accessTimer = window.setTimeout(() => void checkFolderAccess(), 60_000);
+  const path = S.current?.path;
+  let b = document.getElementById("access-banner");
+  const blocked = !!path && !document.hidden && (await invoke<boolean>("folder_blocked", { path }).catch(() => false));
+  if (!blocked) {
+    if (b) b.hidden = true;
+    return;
+  }
+  if (!b) {
+    b = document.createElement("div");
+    b.id = "access-banner";
+    $("banner").insertAdjacentElement("afterend", b);
+  }
+  b.className = "access-banner";
+  b.replaceChildren();
+  b.appendChild(el("span", "grow", "macOS is blocking Claude Deck from this folder, so Claude can't read or change files here. Turn on Claude Deck under Full Disk Access (or Files and Folders), then click Check again."));
+  const fd = b.appendChild(el("button", "btn", "Open Full Disk Access"));
+  fd.onclick = () => void invoke("open_privacy_settings", { page: "full_disk" });
+  const ff = b.appendChild(el("button", "btn", "Files and Folders"));
+  ff.onclick = () => void invoke("open_privacy_settings", { page: "files" });
+  const again = b.appendChild(el("button", "btn", "Check again"));
+  again.onclick = () => void checkFolderAccess();
+  b.hidden = false;
+}
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) void checkFolderAccess();
+});
+
 // ---------------------------------------------------------------- claude check
 async function checkClaude() {
   const r = await invoke<{ found: boolean; path: string | null }>("check_claude");
@@ -1920,6 +1955,7 @@ async function init() {
   render();
   if (S.projects[0]) await switchProject(S.projects[0].path);
   void checkClaude();
+  void checkFolderAccess();
   updater.start();
 }
 

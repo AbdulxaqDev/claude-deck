@@ -34,3 +34,16 @@ Push when `npm run check` passes. Release builds come only from GitHub Actions, 
 Claude Deck is licensed under GPL-3.0. By opening a pull request you agree that your
 contribution is released under GPL-3.0, and that the project owner may also offer it under
 other license terms.
+
+## Code signing (maintainer)
+
+Releases are signed with the project's own self-signed certificate ("Claude Deck
+Self-Signed"). It is free and not trusted by Apple, so it doesn't replace
+notarization, but macOS ties privacy permissions (Documents, Desktop, …) to it
+instead of to each build, so they survive updates. The release job needs the
+secrets `MACOS_CERT_P12` (base64 of the .p12) and `MACOS_CERT_PASSWORD`, and
+refuses to publish an app signed with any other certificate.
+
+Locally, `npm run app` signs the Dev build with the same certificate when
+`~/.claude-deck-signing/deck.keychain-db` exists; otherwise it is ad-hoc signed.
+Never commit anything from `~/.claude-deck-signing`.

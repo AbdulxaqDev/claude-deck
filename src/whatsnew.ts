@@ -21,6 +21,23 @@ interface Version {
 
 const VERSIONS: Version[] = [
   {
+    version: "0.7.1",
+    features: [
+      {
+        id: "keep-folder-access",
+        title: "Folder access is kept after updates",
+        what: "Deck now has its own fixed signature, so macOS remembers that you allowed Documents and other folders. If a folder is still blocked, a red bar shows how to allow it.",
+        steps: ["If macOS asks for folder access once more after this update, click Allow.", "Work in a project in Documents: there should be no more “Operation not permitted” mid-task."],
+      },
+      {
+        id: "titlebar-align",
+        title: "Window buttons line up",
+        what: "The red, yellow and green buttons, the sidebar button and the top bar are now on one line, also with the sidebar folded.",
+        steps: ["Look at the top-left corner.", "Press ⌘B to fold the sidebar and look again."],
+      },
+    ],
+  },
+  {
     version: "0.7.0",
     features: [
       {

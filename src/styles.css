@@ -101,8 +101,8 @@
 
   /* layout */
   --sidebar-w: 260px;
-  --rail-w: 52px;
-  --titlebar-h: 38px;
+  --rail-w: 78px; /* the window buttons end at 69px */
+  --titlebar-h: 32px; /* macOS centres the window buttons at 16px */
   /* rhythm */
   --sp-1: 4px;
   --sp-2: 8px;
@@ -145,7 +145,7 @@ a { color: var(--accent); }
 #app.sb-resizing #sidebar { transition: none; }
 .sb-drag { height: var(--titlebar-h); flex: none; }
 /* Sits just right of the traffic lights, in the same place expanded or collapsed. */
-.sb-toggle { position: fixed; top: 7px; left: 76px; z-index: 40; width: 24px; height: 24px; border-radius: var(--radius); display: inline-flex; align-items: center; justify-content: center; color: var(--fg-faint); transition: background-color var(--dur), color var(--dur); }
+.sb-toggle { position: fixed; top: calc((var(--titlebar-h) - 24px) / 2); left: 76px; z-index: 40; width: 24px; height: 24px; border-radius: var(--radius); display: inline-flex; align-items: center; justify-content: center; color: var(--fg-faint); transition: background-color var(--dur), color var(--dur); }
 .sb-toggle:hover { background: var(--bg-hover); color: var(--fg); }
 .sb-toggle:active { background: var(--bg-active); }
 .sb-resize { position: absolute; top: 0; bottom: 0; right: -3px; width: 6px; z-index: 6; cursor: col-resize; }
@@ -228,7 +228,9 @@ a { color: var(--accent); }
 .dot.on { background: var(--success); } .dot.off { background: var(--fg-faint); } .dot.err { background: var(--danger); }
 
 /* ---------- collapsed sidebar: the rail ---------- */
-#app.sb-rail #titlebar { padding-left: calc(var(--sp-3) + 112px - var(--rail-w)); }
+#app.sb-rail #titlebar { padding-left: calc(32px + var(--sp-3)); }
+/* Folded: the window buttons fill the rail's top, so the toggle moves just right of it. */
+#app.sb-rail .sb-toggle { left: calc(var(--rail-w) + var(--sp-2)); }
 .rail-proj { padding: 0 0 var(--sp-2); display: flex; justify-content: center; }
 .rail-proj .sb-menu { left: calc(100% - var(--sp-1)); right: auto; top: 0; margin: 0; width: 280px; }
 .rail-nav, .rail-foot { flex: none; display: flex; flex-direction: column; align-items: center; gap: var(--sp-1); padding: var(--sp-1) 0; }
@@ -239,7 +241,7 @@ a { color: var(--accent); }
 .rail-btn { position: relative; flex: none; width: 36px; height: 36px; border-radius: var(--radius-lg); display: inline-flex; align-items: center; justify-content: center; color: var(--fg-dim); font-size: var(--fs-sm); font-weight: 600; letter-spacing: .01em; transition: background-color var(--dur), color var(--dur), box-shadow var(--dur); }
 .rail-btn:hover { background: var(--bg-hover); color: var(--fg); }
 .rail-btn.active { background: var(--bg-active); color: var(--fg-strong); }
-.rail-btn.active::before { content: ""; position: absolute; left: -8px; top: 10px; bottom: 10px; width: 3px; border-radius: 0 3px 3px 0; background: var(--accent); }
+.rail-btn.active::before { content: ""; position: absolute; left: calc((36px - var(--rail-w)) / 2); top: 10px; bottom: 10px; width: 3px; border-radius: 0 3px 3px 0; background: var(--accent); }
 .rail-btn.accent { color: var(--accent); }
 .rail-avatar { background: var(--bg-hover); color: var(--fg); font-weight: 700; }
 .rail-avatar:hover { background: var(--bg-active); }
@@ -259,8 +261,8 @@ a { color: var(--accent); }
 #titlebar { height: var(--titlebar-h); flex: none; display: flex; align-items: center; gap: var(--sp-3); padding: 0 var(--sp-3) 0 var(--sp-4); border-bottom: 1px solid var(--border); white-space: nowrap; overflow: hidden; transition: padding-left .2s var(--ease); }
 #title-chat { font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 #title-path { color: var(--fg-faint); font-size: var(--fs-sm); overflow: hidden; text-overflow: ellipsis; }
-#banner { flex: none; padding: var(--sp-2) var(--sp-4); background: var(--danger-bg); border-bottom: 1px solid var(--danger-border); color: var(--danger-text); display: flex; gap: var(--sp-3); align-items: center; }
-#banner .grow { flex: 1; }
+#banner, .access-banner { flex: none; padding: var(--sp-2) var(--sp-4); background: var(--danger-bg); border-bottom: 1px solid var(--danger-border); color: var(--danger-text); display: flex; gap: var(--sp-3); align-items: center; }
+#banner .grow, .access-banner .grow { flex: 1; }
 #terminals { flex: 1; min-height: 0; position: relative; background: var(--bg); }
 .term { position: absolute; inset: 6px 4px 4px 10px; }
 .term .xterm { height: 100%; }

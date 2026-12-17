@@ -284,6 +284,35 @@ fn app_info(st: State<AppState>) -> AppInfo {
     }
 }
 
+/// True when macOS privacy protection (TCC) blocks Deck from reading `path`,
+/// e.g. a project in Documents after Deck lost its "Files and Folders" grant.
+#[tauri::command]
+async fn folder_blocked(path: String) -> bool {
+    tauri::async_runtime::spawn_blocking(move || match std::fs::read_dir(&path) {
+        Ok(_) => false,
+        Err(e) => e.kind() == std::io::ErrorKind::PermissionDenied,
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// Open a fixed System Settings privacy page (no URL comes from the web view).
+#[tauri::command]
+fn open_privacy_settings(page: String) -> Result<(), String> {
+    let url = match page.as_str() {
+        "full_disk" => "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
+        "files" => {
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders"
+        }
+        _ => return Err("unknown settings page".into()),
+    };
+    std::process::Command::new("/usr/bin/open")
+        .arg(url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 async fn check_claude() -> ClaudeCheck {
     tauri::async_runtime::spawn_blocking(|| {
@@ -927,6 +956,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             app_info,
             check_claude,
+            folder_blocked,
+            open_privacy_settings,
             projects_list,
             project_touch,
             project_pick,

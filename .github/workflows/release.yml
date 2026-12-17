@@ -16,6 +16,9 @@ jobs:
       contents: write # create the (draft) release and upload assets
       id-token: write # build provenance attestation
       attestations: write
+    env:
+      # SHA-1 of the signing certificate; macOS ties permissions to it.
+      EXPECTED_CERT_SHA1: 1E26664D600B532EE69637BACF4A7BEB58EA90CB
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -31,6 +34,32 @@ jobs:
       # Lifecycle scripts are not needed: esbuild and the Tauri CLI ship their
       # native binaries as optional platform packages.
       - run: npm ci --ignore-scripts
+      # Sign with the project's own self-signed certificate (free; not Apple-trusted).
+      # macOS then knows the app by this certificate instead of by each build's hash,
+      # so folder permissions (Documents, Desktop, …) survive updates.
+      - name: Import signing certificate
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MACOS_CERT_P12:-}" ] || [ -z "${MACOS_CERT_PASSWORD:-}" ]; then
+            echo "::error::Secrets MACOS_CERT_P12 / MACOS_CERT_PASSWORD are missing"; exit 1
+          fi
+          kc="$RUNNER_TEMP/deck-signing.keychain-db"
+          kcpw="$(openssl rand -hex 24)"
+          security create-keychain -p "$kcpw" "$kc"
+          security set-keychain-settings -lut 21600 "$kc"
+          security unlock-keychain -p "$kcpw" "$kc"
+          printf '%s' "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign >/dev/null
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -k "$kcpw" "$kc" >/dev/null
+          # shellcheck disable=SC2046
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          id="$(security find-identity -p codesigning "$kc" | awk '/"Claude Deck Self-Signed"/ {print $2; exit}')"
+          test "$id" = "$EXPECTED_CERT_SHA1"
+          echo "APPLE_SIGNING_IDENTITY=$id" >> "$GITHUB_ENV"
       - id: tauri
         uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
         env:
@@ -61,6 +90,13 @@ jobs:
           jq -r '.[]' <<<"$ARTIFACTS" | while IFS= read -r f; do
             if [ -f "$f" ]; then cp "$f" release-assets/; fi
           done
+          # The app must carry the project certificate, or permissions reset on update.
+          chk="$RUNNER_TEMP/sigcheck"; mkdir -p "$chk"
+          tar -xzf release-assets/*.app.tar.gz -C "$chk"
+          req="$(codesign -d -r- "$chk"/*.app 2>&1)"
+          echo "$req"
+          leaf="$(tr 'A-F' 'a-f' <<<"$EXPECTED_CERT_SHA1")"
+          grep -Eq "certificate (leaf|root) = H\"$leaf\"" <<<"$req"
           cd release-assets
           shasum -a 256 -- * > SHA256SUMS.txt
           cat SHA256SUMS.txt
