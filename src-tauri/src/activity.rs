@@ -28,7 +28,6 @@ use crate::transcript::tool_summary;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -262,14 +261,12 @@ impl Parser {
                     }
                 }
             }
-            "system" => {
-                if s_of(v, "subtype") == Some("scheduled_task_fire") {
-                    if let Some(i) = s_of(v, "taskId").and_then(|id| self.find(id)) {
-                        let t = &mut self.tracks[i];
-                        t.item.detail = Some("Fired".into());
-                        if t.item.kind == "cron" && t.item.sub.as_deref() != Some("recurring") {
-                            t.end("completed", ts);
-                        }
+            "system" if s_of(v, "subtype") == Some("scheduled_task_fire") => {
+                if let Some(i) = s_of(v, "taskId").and_then(|id| self.find(id)) {
+                    let t = &mut self.tracks[i];
+                    t.item.detail = Some("Fired".into());
+                    if t.item.kind == "cron" && t.item.sub.as_deref() != Some("recurring") {
+                        t.end("completed", ts);
                     }
                 }
             }
@@ -645,7 +642,7 @@ impl Reader {
     /// Calls `f` for each new complete line. Returns false if the file was
     /// replaced or truncated (the caller should start over).
     fn read(&mut self, path: &Path, mut f: impl FnMut(&str)) -> std::io::Result<bool> {
-        let mut file = File::open(path)?;
+        let mut file = crate::fsutil::open_file(path)?;
         let md = file.metadata()?;
         if (self.ino != 0 && md.ino() != self.ino) || md.len() < self.offset {
             return Ok(false);
@@ -826,7 +823,7 @@ fn agent_file(
         if created + 5_000 < t.item.started_ms {
             continue;
         }
-        let Ok(meta) = std::fs::read(&p)
+        let Ok(meta) = crate::fsutil::read_file(&p, 64 * 1024)
             .map_err(|_| ())
             .and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|_| ()))
         else {
@@ -1149,7 +1146,7 @@ pub fn clean_terminal(s: &str) -> String {
 
 /// Tail of a text file (at most `max` bytes), starting at a line boundary.
 pub fn text_tail(path: &Path, max: u64) -> std::io::Result<Output> {
-    let mut f = File::open(path)?;
+    let mut f = crate::fsutil::open_file(path)?;
     let md = f.metadata()?;
     let size = md.len();
     let start = size.saturating_sub(max);
@@ -1172,7 +1169,7 @@ pub fn text_tail(path: &Path, max: u64) -> std::io::Result<Output> {
 
 /// Recent steps of a subagent transcript.
 pub fn agent_steps(path: &Path) -> std::io::Result<Output> {
-    let mut f = File::open(path)?;
+    let mut f = crate::fsutil::open_file(path)?;
     let size = f.metadata()?.len();
     let start = size.saturating_sub(AGENT_TAIL);
     f.seek(SeekFrom::Start(start))?;

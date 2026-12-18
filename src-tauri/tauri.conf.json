@@ -1,12 +1,12 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Claude Deck",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "identifier": "io.github.claudedeck",
   "build": {
-    "beforeDevCommand": "npm run dev",
+    "beforeDevCommand": "npm run voice && npm run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "npm run build && npm run voice",
     "frontendDist": "../dist"
   },
   "app": {
@@ -46,7 +46,11 @@
     ],
     "macOS": {
       "signingIdentity": "-",
-      "hardenedRuntime": false,
+      "hardenedRuntime": true,
+      "entitlements": "app.entitlements",
+      "files": {
+        "Helpers/Claude Deck Voice": "binaries/Claude Deck Voice"
+      },
       "minimumSystemVersion": "11.0"
     },
     "createUpdaterArtifacts": true

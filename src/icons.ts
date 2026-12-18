@@ -15,6 +15,7 @@ const ICONS: Record<string, Part[]> = {
   clock: [["circle", 12, 12, 8], ["path", "M12 8v4.5l3 2"]],
   sparkle: [["path", "M12 4l1.7 4.8 4.8 1.7-4.8 1.7L12 17l-1.7-4.8-4.8-1.7 4.8-1.7z"]],
   check: [["path", "M5.5 12.5l4 4 9-9"]],
+  mic: [["rect", 9, 3.5, 6, 11, 3], ["path", "M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v2.5"]],
   monitor: [["rect", 3.5, 5, 17, 11.5, 2], ["path", "M9 19.5h6M12 16.5v3"]],
 };
 

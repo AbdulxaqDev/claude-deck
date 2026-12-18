@@ -70,6 +70,10 @@ Claude Deck is built around that:
 - **Inbox (⌘I)**: one list of everything that needs you, across all projects. That covers
   permission requests, chats waiting for an answer, and finished chats with their final
   report. Reply to a finished chat without opening it, or jump straight into it.
+- **Voice input (⌘⇧D)**: speak and watch the words appear, then press Enter to put them into
+  your message. It never sends by itself. Offline, with Apple's on-device engine; your voice
+  is never saved. Code words and your project's names are written correctly. English, macOS
+  26 or newer.
 - **Approve from Deck**: when Claude asks for permission (run a command, edit a file, fetch
   a URL), Deck shows the request with **Allow**, **Always allow** (Claude Code's own
   suggested rule), **Deny** (with an optional "do this instead" message) or **Answer in
@@ -155,7 +159,7 @@ a link to the install guide.
 
 ### Build from source
 
-Requirements: macOS 11+, Rust (stable), Node.js 20+, Xcode command line tools.
+Requirements: macOS 11+, Rust (stable), Node.js 20+, Xcode command line tools 26+ (for voice input).
 
 ```sh
 git clone https://github.com/AbdulxaqDev/claude-deck.git && cd claude-deck
@@ -223,6 +227,7 @@ Shortcuts** (⌘/) shows the full list, including Claude Code's own keys.
 | ⌘/ | Keyboard shortcuts |
 | ⌘C / ⌘V | Copy selection / paste |
 | ⌘A | Select all terminal text |
+| ⌘⇧D | Voice input: start, then insert the text |
 | ⇧Enter or ⌥Enter | Newline in the Claude prompt |
 | ⌘← / ⌘→, ⌥← / ⌥→ | Line start/end, word left/right |
 | ⌘-click | Open link |
@@ -426,10 +431,12 @@ What Claude Deck can do on your Mac, and where it writes:
   process table for your own user. For other `claude` processes it reads only the working
   folder, the arguments, and four environment variables (`TERM_PROGRAM`, `TMUX`,
   `CLAUDE_DECK_CHAT` and `CLAUDE_DECK_SOCK`). Everything else in another process's
-  environment is discarded.
+  environment is discarded. When you start voice input, Deck also reads the file, function
+  and class names of that chat's project, to spell them correctly.
 - **Types into chats:** only text you send or line up, and only while a `claude` process
   owns that chat's terminal, is finished, and shows no prompt or menu. This is checked in
-  Rust for the paste and again for Enter. Control characters are removed.
+  Rust for the paste and again for Enter. Control characters are removed. Dictated text can also
+  be added while Claude is working, but Deck never presses Enter for it.
 - **Runs git** to show diffs, with the repository's own hooks, filters, external diff and
   pager commands switched off.
 - **Stops processes:** its own chats, and an external `claude` process only after you
@@ -441,6 +448,12 @@ What Claude Deck can do on your Mac, and where it writes:
     0600 backup, an atomic replace that keeps the file's mode (and a symlink, if it is
     one), and leaves other hooks untouched. **Disable** removes exactly the entries Deck
     added.
+- **Microphone:** only the small "Claude Deck Voice" helper asks for it, and only when you
+  start voice input. It has its own macOS permission, apart from Deck, so commands in your
+  chats don't get the microphone through Deck. The helper runs only when the signed, hardened
+  Deck app itself started it and reads its output. (A build from source without a certificate
+  has a weaker check.) For the same reason, Claude Code's own `/voice`
+  isn't expected to work inside Deck. Audio stays in memory.
 - **Network:** none, except the update check (GitHub Releases over HTTPS). Updates are
   installed only if they're signed with the project's key, including the signed version
   number.

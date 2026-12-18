@@ -24,7 +24,7 @@ jobs:
           toolchain: 1.91.1
           components: clippy, rustfmt
       - name: Frontend build
-        run: npm ci --ignore-scripts && npm run build
+        run: npm ci --ignore-scripts && npm run build && npm run voice
       - name: Format
         working-directory: src-tauri
         run: cargo fmt --check

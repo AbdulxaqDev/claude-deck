@@ -7,7 +7,6 @@
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -130,7 +129,7 @@ impl HistoryCache {
 }
 
 fn read_title(path: &Path, size: u64) -> Option<String> {
-    let mut f = File::open(path).ok()?;
+    let mut f = crate::fsutil::open_file(path).ok()?;
     if size <= 2 * CHUNK {
         let mut buf = Vec::with_capacity(size as usize);
         f.read_to_end(&mut buf).ok()?;
@@ -285,7 +284,7 @@ mod tests {
 
     fn write(dir: &Path, name: &str, lines: &[String]) -> PathBuf {
         let p = dir.join(name);
-        let mut f = File::create(&p).unwrap();
+        let mut f = std::fs::File::create(&p).unwrap();
         for l in lines {
             writeln!(f, "{l}").unwrap();
         }

@@ -21,6 +21,22 @@ interface Version {
 
 const VERSIONS: Version[] = [
   {
+    version: "0.8.0",
+    features: [
+      {
+        id: "voice",
+        title: "Voice input",
+        what: "Speak instead of typing. Works offline, in English: your voice stays on this Mac and is never saved. Code words like npm and your project's names are written correctly.",
+        steps: [
+          "Open a chat and click the microphone at the top right (or press ⌘⇧D). The first time, click Allow.",
+          "Say: “Open the README file and tell me what this project does.”",
+          "Press Enter. The text is in your message, not sent yet. Press Enter again to send it.",
+          "“Stop and edit” lets you change the text first. Esc cancels.",
+        ],
+      },
+    ],
+  },
+  {
     version: "0.7.1",
     features: [
       {

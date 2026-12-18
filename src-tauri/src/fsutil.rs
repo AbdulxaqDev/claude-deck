@@ -45,6 +45,31 @@ pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Read a regular file of at most `max` bytes.
+pub fn read_file(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    open_file(path)?.take(max + 1).read_to_end(&mut out)?;
+    if out.len() as u64 > max {
+        return Err(std::io::Error::other("file too large"));
+    }
+    Ok(out)
+}
+
+/// Open a file for reading, but only a regular one: opening a named pipe that
+/// someone put there would otherwise block forever.
+pub fn open_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if f.metadata()?.is_file() {
+        Ok(f)
+    } else {
+        Err(std::io::Error::other("not a regular file"))
+    }
+}
+
 /// Atomically replace `target` with `bytes`: write a uniquely named temp file
 /// in the same directory (create_new, O_NOFOLLOW, explicit `mode`), fsync it,
 /// optionally run `before_rename` (e.g. a concurrency check), then rename.
@@ -106,6 +131,20 @@ pub fn create_new_private(path: &Path, bytes: &[u8]) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_named_pipe_is_refused_at_once() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("agent-x.meta.json");
+        let c = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+        // SAFETY: c is a valid path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert!(open_file(&p).is_err());
+        let f = d.path().join("f");
+        std::fs::write(&f, "12345").unwrap();
+        assert_eq!(read_file(&f, 5).unwrap(), b"12345");
+        assert!(read_file(&f, 4).is_err());
+    }
 
     #[test]
     fn private_dirs_are_0700_and_tightened() {

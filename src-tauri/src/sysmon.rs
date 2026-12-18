@@ -267,7 +267,7 @@ pub fn counted_interface(name: &str) -> bool {
 /// The busiest processes by CPU and by memory.
 pub fn top_procs(mut all: Vec<Proc>) -> Procs {
     let count = all.len();
-    all.sort_by(|a, b| b.mem.cmp(&a.mem));
+    all.sort_by_key(|p| std::cmp::Reverse(p.mem));
     let by_mem = all.iter().take(TOP).cloned().collect();
     all.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then(b.mem.cmp(&a.mem)));
     let by_cpu = all.into_iter().take(TOP).collect();
@@ -690,7 +690,9 @@ mod imp {
         }
         let words = unsafe { std::slice::from_raw_parts(info, count as usize) };
         let ticks = words
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .take(ncpu as usize)
             .map(|c| [c[0] as u32, c[1] as u32, c[2] as u32, c[3] as u32])
             .collect();

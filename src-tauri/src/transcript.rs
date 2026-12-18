@@ -3,7 +3,6 @@
 
 use serde::Serialize;
 use serde_json::Value;
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -129,7 +128,7 @@ impl LineTail {
 
     /// Read whatever was appended since the last call.
     pub fn read_new(&mut self, path: &Path) -> std::io::Result<TailRead> {
-        let mut f = File::open(path)?;
+        let mut f = crate::fsutil::open_file(path)?;
         let size = f.metadata()?.len();
         let mut reset = false;
         let mut omitted = false;
@@ -352,12 +351,10 @@ pub fn record_items(v: &Value) -> Vec<ViewItem> {
                 }
             }
         }
-        "system" => {
-            if v.get("subtype").and_then(Value::as_str) == Some("compact_boundary") {
-                out.push(ViewItem::Notice {
-                    text: "Conversation compacted".into(),
-                });
-            }
+        "system" if v.get("subtype").and_then(Value::as_str) == Some("compact_boundary") => {
+            out.push(ViewItem::Notice {
+                text: "Conversation compacted".into(),
+            });
         }
         _ => {}
     }
@@ -422,7 +419,7 @@ pub fn derive_status(tail_lines: &[String], secs_since_write: u64) -> &'static s
 
 /// Last ~64 KiB of a transcript as complete lines (for status derivation).
 pub fn tail_lines(path: &Path, max: u64) -> Vec<String> {
-    let Ok(mut f) = File::open(path) else {
+    let Ok(mut f) = crate::fsutil::open_file(path) else {
         return vec![];
     };
     let Ok(size) = f.metadata().map(|m| m.len()) else {

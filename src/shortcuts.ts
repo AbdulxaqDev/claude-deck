@@ -68,6 +68,7 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
   {
     title: "Terminal",
     items: [
+      app("voice_input", "CmdOrCtrl+Shift+D", "Voice input", "Speak, then press Enter to put the text in your message"),
       keys([["⌘", "C"], ["⌘", "V"]], "Copy / paste", undefined, "/"),
       app("select_all", "CmdOrCtrl+A", "Select all terminal text"),
       keys([["⇧", "Enter"], ["⌥", "Enter"]], "New line in your message"),

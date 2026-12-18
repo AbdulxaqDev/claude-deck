@@ -1,0 +1,297 @@
+//! Voice input: runs the "Claude Deck Voice" helper (src-tauri/voice) and passes its
+//! text on to the page. The helper owns the microphone permission; this process
+//! never touches audio. Text is kept in memory only and is never logged.
+
+use crate::words::{fix, Glossary};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Arc, Mutex, RwLock};
+use tauri::ipc::Channel;
+
+const HELPER: &str = "Claude Deck Voice";
+/// More than ten minutes of speech; a longer line means something is wrong.
+const MAX_LINE: u64 = 256 * 1024;
+
+struct Session {
+    child: Arc<Mutex<Child>>,
+    stdin: ChildStdin,
+}
+
+impl Session {
+    fn end(self) {
+        drop(self.stdin);
+        // Child::kill does nothing once the process was waited for.
+        let _ = self.child.lock().unwrap().kill();
+    }
+}
+
+#[derive(Default)]
+struct Slot {
+    session: Option<Session>,
+    /// Runs up to this one were cancelled, even if they have not started yet.
+    cancelled: u64,
+}
+
+/// At most one helper runs at a time.
+#[derive(Default)]
+pub struct Voice(Mutex<Slot>);
+
+impl Voice {
+    fn start(
+        &self,
+        run: u64,
+        mode: &str,
+        names: Arc<RwLock<Glossary>>,
+        out: Channel<Value>,
+    ) -> Result<(), String> {
+        let exe = helper().ok_or("Voice input is missing from this copy of Claude Deck.")?;
+        let mut slot = self.0.lock().unwrap();
+        if run <= slot.cancelled {
+            return Err("cancelled".into());
+        }
+        if let Some(old) = slot.session.take() {
+            old.end();
+        }
+        let keep = ["HOME", "TMPDIR", "USER", "LANG"];
+        let mut child = Command::new(exe)
+            .arg(mode)
+            .env_clear()
+            .envs(keep.iter().filter_map(|k| Some((k, std::env::var_os(k)?))))
+            .current_dir("/")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Voice input could not start: {e}"))?;
+        let stdin = child.stdin.take().ok_or("no input pipe")?;
+        let stdout = child.stdout.take().ok_or("no output pipe")?;
+        let child = Arc::new(Mutex::new(child));
+        slot.session = Some(Session {
+            child: child.clone(),
+            stdin,
+        });
+        std::thread::spawn(move || {
+            let ended = pump(stdout, &names, |v| out.send(v).is_ok());
+            if !ended {
+                let _ = out.send(json!({ "type": "error", "code": "ended" }));
+            }
+            let mut c = child.lock().unwrap();
+            let _ = c.kill();
+            let _ = c.wait();
+        });
+        Ok(())
+    }
+
+    /// End the helper, and never start `run` or an earlier one.
+    pub fn cancel(&self, run: u64) {
+        let mut slot = self.0.lock().unwrap();
+        slot.cancelled = slot.cancelled.max(run);
+        if let Some(s) = slot.session.take() {
+            s.end();
+        }
+    }
+
+    fn stop(&self) {
+        if let Some(s) = self.0.lock().unwrap().session.as_mut() {
+            let _ = s.stdin.write_all(b"stop\n");
+        }
+    }
+}
+
+/// Forward the helper's lines. True when it finished properly.
+fn pump(from: impl Read, names: &RwLock<Glossary>, send: impl Fn(Value) -> bool) -> bool {
+    let mut r = BufReader::new(from);
+    loop {
+        let mut line = Vec::new();
+        match r.by_ref().take(MAX_LINE).read_until(b'\n', &mut line) {
+            Ok(n) if n > 0 && line.ends_with(b"\n") => {}
+            _ => return false,
+        }
+        let Some(v) = event(&line, &names.read().unwrap()) else {
+            continue;
+        };
+        let last = matches!(v["type"].as_str(), Some("done" | "error" | "installed"));
+        if !send(v) || last {
+            return last;
+        }
+    }
+}
+
+/// One checked event: only known fields get through, with the code words fixed.
+fn event(line: &[u8], names: &Glossary) -> Option<Value> {
+    let v: Value = serde_json::from_slice(line).ok()?;
+    let text = |k: &str| {
+        let t: String = v[k]
+            .as_str()
+            .unwrap_or("")
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        t
+    };
+    let word = |k: &str| {
+        let t = v[k].as_str().unwrap_or("");
+        t.chars()
+            .filter(|c| c.is_ascii_lowercase() || *c == '_')
+            .take(24)
+            .collect::<String>()
+    };
+    Some(match v["type"].as_str()? {
+        t @ ("ready" | "asking" | "quiet" | "installed") => json!({ "type": t }),
+        t @ ("level" | "download") => {
+            json!({ "type": t, "v": v["v"].as_f64().unwrap_or(0.0).clamp(0.0, 1.0) })
+        }
+        "text" => {
+            // Fix both parts together: a name may be split between them.
+            let done = fix(&text("final"), names);
+            let all = fix(&format!("{}{}", text("final"), text("partial")), names);
+            match all.strip_prefix(&done) {
+                Some(rest) => json!({ "type": "text", "final": done, "partial": rest }),
+                None => json!({ "type": "text", "final": "", "partial": all }),
+            }
+        }
+        "done" => {
+            json!({ "type": "done", "text": fix(&text("text"), names), "reason": word("reason") })
+        }
+        "error" => json!({ "type": "error", "code": word("code") }),
+        _ => return None,
+    })
+}
+
+/// The helper inside this app (Contents/Helpers), never one from PATH.
+fn helper() -> Option<PathBuf> {
+    let p = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let contents = p.parent()?.parent()?;
+    Some(contents.join("Helpers").join(HELPER)).filter(|p| p.is_file())
+}
+
+/// Apple's on-device engine needs macOS 26.
+fn macos_major() -> u32 {
+    let mut buf = [0u8; 32];
+    let mut len = buf.len();
+    let name = c"kern.osproductversion";
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return 0;
+    }
+    let s = String::from_utf8_lossy(&buf[..len.min(buf.len())]);
+    s.split('.')
+        .next()
+        .and_then(|m| m.parse().ok())
+        .unwrap_or(0)
+}
+
+#[tauri::command]
+pub fn voice_supported() -> bool {
+    macos_major() >= 26 && helper().is_some()
+}
+
+/// Start listening; `project` (an open one) provides the names to recognize.
+#[tauri::command]
+pub async fn voice_start(
+    app: tauri::AppHandle,
+    project: String,
+    run: u64,
+    events: Channel<Value>,
+) -> Result<(), String> {
+    use tauri::Manager;
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<crate::AppState>();
+        let root = crate::allowed_project(&state, &project)?;
+        let names = Arc::new(RwLock::new(Glossary::default()));
+        let filled = names.clone();
+        std::thread::spawn(move || {
+            let g = Glossary::scan(&root);
+            *filled.write().unwrap() = g;
+        });
+        app.state::<Voice>().start(run, "listen", names, events)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Download Apple's language file (only after the user clicked Download).
+#[tauri::command]
+pub fn voice_install(
+    voice: tauri::State<Voice>,
+    run: u64,
+    events: Channel<Value>,
+) -> Result<(), String> {
+    voice.start(run, "install", Arc::default(), events)
+}
+
+/// Finish: the helper answers with "done" and the whole text.
+#[tauri::command]
+pub fn voice_stop(voice: tauri::State<Voice>) {
+    voice.stop();
+}
+
+#[tauri::command]
+pub fn voice_cancel(voice: tauri::State<Voice>, run: u64) {
+    voice.cancel(run);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(input: &str) -> (Vec<Value>, bool) {
+        let got = Mutex::new(vec![]);
+        let ok = pump(input.as_bytes(), &RwLock::default(), |v| {
+            got.lock().unwrap().push(v);
+            true
+        });
+        (got.into_inner().unwrap(), ok)
+    }
+
+    #[test]
+    fn passes_known_events_only() {
+        let (got, ok) = run(concat!(
+            "{\"type\":\"ready\",\"extra\":\"x\"}\n",
+            "not json\n{\"type\":\"evil\"}\n",
+            "{\"type\":\"level\",\"v\":7}\n",
+            "{\"type\":\"text\",\"final\":\"Run NPM\",\"partial\":\" test\\u001b[31m\"}\n",
+            "{\"type\":\"done\",\"text\":\"Use GIT.\",\"reason\":\"stop\"}\n",
+            "{\"type\":\"level\",\"v\":0}\n",
+        ));
+        assert!(ok);
+        assert_eq!(
+            got,
+            [
+                json!({ "type": "ready" }),
+                json!({ "type": "level", "v": 1.0 }),
+                json!({ "type": "text", "final": "Run npm", "partial": " test [31m" }),
+                json!({ "type": "done", "text": "Use git.", "reason": "stop" }),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_crash_or_endless_line_is_an_error() {
+        assert!(!run("{\"type\":\"ready\"}\n").1);
+        assert!(!run(&"x".repeat(MAX_LINE as usize + 10)).1);
+    }
+
+    #[test]
+    fn a_cancelled_run_never_starts() {
+        let v = Voice::default();
+        v.cancel(5);
+        v.cancel(3);
+        assert_eq!(v.0.lock().unwrap().cancelled, 5);
+    }
+
+    #[test]
+    fn knows_the_macos_version() {
+        assert!(macos_major() >= 11);
+    }
+}

@@ -12,3 +12,5 @@ src-tauri/gen/schemas/
 *.p12
 .env*
 .tauri/
+# Built from src-tauri/voice by scripts/build-voice.sh
+src-tauri/binaries/

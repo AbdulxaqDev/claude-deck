@@ -3,6 +3,7 @@
 set -e
 cd "$(dirname "$0")/.."
 npm run build
+npm run voice
 cd src-tauri
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings

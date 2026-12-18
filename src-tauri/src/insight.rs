@@ -11,7 +11,6 @@ use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
@@ -189,7 +188,7 @@ pub(crate) fn parse_rfc3339_ms(s: &str) -> Option<u64> {
 /// Calls `f` for each line of `path`, skipping lines over `MAX_LINE` and
 /// stopping after `MAX_SCAN` bytes.
 fn for_each_line(path: &Path, mut f: impl FnMut(&[u8])) -> std::io::Result<()> {
-    let mut r = BufReader::with_capacity(64 * 1024, File::open(path)?);
+    let mut r = BufReader::with_capacity(64 * 1024, crate::fsutil::open_file(path)?);
     let mut line = Vec::new();
     let mut overlong = false;
     let mut total = 0u64;
@@ -1429,7 +1428,7 @@ mod tests {
     }
 
     fn write_lines(path: &Path, lines: &[String]) {
-        let mut f = File::create(path).unwrap();
+        let mut f = std::fs::File::create(path).unwrap();
         for l in lines {
             writeln!(f, "{l}").unwrap();
         }

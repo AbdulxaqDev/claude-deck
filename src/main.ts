@@ -20,6 +20,8 @@ import { ReviewPanel, type ChatSummary, type ReviewTarget } from "./review";
 import { Activity, type ActChat } from "./activity";
 import { SystemMonitor } from "./monitor";
 import { Notifier } from "./notify";
+import { VoiceInput } from "./voice";
+import { icon } from "./icons";
 import {
   Sidebar,
   type ChatStatus,
@@ -138,6 +140,7 @@ const S = {
   hooksUpdateLater: false,
   info: null as AppInfo | null,
   view: "chat" as View,
+  voiceOk: false,
   perms: [] as PermRequest[],
   /** Transcript summaries by session id. */
   summaries: new Map<string, ChatSummary>(),
@@ -370,7 +373,7 @@ function focusActive() {
   requestAnimationFrame(() => {
     const a = document.activeElement;
     if (a instanceof HTMLInputElement || a instanceof HTMLTextAreaElement || a instanceof HTMLSelectElement) return;
-    if (S.view !== "chat") return;
+    if (S.view !== "chat" || voice.focused) return;
     if (activeExternal()) live.focus();
     else activeChat()?.term.focus();
   });
@@ -442,6 +445,7 @@ function render() {
   renderPermBar(active);
   renderDesk();
   activity.update(actChats().find((c) => c.active) ?? null);
+  renderVoiceButton();
   renderReviewButton();
   updateBadge();
   rememberChats();
@@ -609,6 +613,13 @@ function updateReview() {
   else if (review.key !== t.key) void review.show(t);
 }
 
+function renderVoiceButton() {
+  const b = $("title-voice");
+  const c = activeChat();
+  b.hidden = !S.voiceOk || S.view !== "chat" || !c || c.exited;
+  b.classList.toggle("on", voice.open);
+}
+
 function renderReviewButton() {
   const b = $("title-review");
   const t = S.view === "chat" ? reviewTarget() : null;
@@ -687,6 +698,41 @@ function toast(text: string) {
   t.classList.add("show");
   clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => t!.classList.remove("show"), 2200);
+}
+
+// ---------------------------------------------------------------- voice input
+const voice = new VoiceInput($("main"), {
+  insert: insertDictated,
+  closed: () => focusActive(),
+  changed: () => renderVoiceButton(),
+});
+
+function toggleVoice() {
+  if (!S.voiceOk) return toast("Voice input needs macOS 26 or newer.");
+  const c = activeChat();
+  if (voice.open) voice.toggle({ id: "", name: "", project: "" });
+  else if (S.view !== "chat" || !c || c.exited) toast("Open a running chat first, then speak.");
+  else voice.toggle({ id: c.id, name: c.name, project: c.project });
+}
+
+/** Put dictated text into Claude's prompt. Never presses Enter. */
+async function insertDictated(chatId: string, text: string): Promise<string | null> {
+  const c = chatById(chatId);
+  if (!c || c.exited) return "That chat isn't running any more. You can copy the text";
+  // Typing there would answer the open question instead.
+  if (hasPerm(c) || c.status === "waiting" || c.asks || c.menu) return "Claude is asking something in this chat. Answer it first, then insert";
+  if (c.sending) return "Deck is sending something to this chat. Try again in a moment";
+  // Marked as unsent text first: a queued task must not press Enter on it.
+  const { draft, line } = c;
+  if (!draft) c.line = text.startsWith("/") ? "command" : "text";
+  c.draft = true;
+  try {
+    await invoke("claude_paste", { chatId, text: draft ? ` ${text}` : text });
+    return null;
+  } catch (e) {
+    Object.assign(c, { draft, line });
+    return String(e).replace(/\.$/, "");
+  }
 }
 
 /** Why Deck must not type into this chat right now. Enter would accept a menu
@@ -1292,6 +1338,7 @@ async function wakeChat(c: Chat) {
 function dropChat(c: Chat) {
   void invoke("pty_kill", { chatId: c.id });
   S.perms = S.perms.filter((p) => p.chatId !== c.id);
+  voice.chatClosed(c.id);
   c.term.dispose();
   S.chats = S.chats.filter((x) => x !== c);
   if (S.activeByProject.get(c.project) === c.id) S.activeByProject.delete(c.project);
@@ -1384,6 +1431,7 @@ async function closeChat(id: string) {
   const idx = siblings.indexOf(c);
   void invoke("pty_kill", { chatId: c.id });
   S.perms = S.perms.filter((p) => p.chatId !== c.id);
+  voice.chatClosed(c.id);
   c.term.dispose();
   S.chats = S.chats.filter((x) => x !== c);
   if (S.activeByProject.get(c.project) === c.id) {
@@ -1676,11 +1724,18 @@ async function checkFolderAccess() {
   }
   b.className = "access-banner";
   b.replaceChildren();
-  b.appendChild(el("span", "grow", "macOS is blocking Claude Deck from this folder, so Claude can't read or change files here. Turn on Claude Deck under Full Disk Access (or Files and Folders), then click Check again."));
-  const fd = b.appendChild(el("button", "btn", "Open Full Disk Access"));
-  fd.onclick = () => void invoke("open_privacy_settings", { page: "full_disk" });
-  const ff = b.appendChild(el("button", "btn", "Files and Folders"));
+  b.appendChild(el("span", "grow", "macOS is blocking Claude Deck from this folder, so Claude can't read or change files here. Turn on this folder for Claude Deck under Files and Folders, then click Check again."));
+  const ff = b.appendChild(el("button", "btn", "Open Files and Folders"));
   ff.onclick = () => void invoke("open_privacy_settings", { page: "files" });
+  const fd = b.appendChild(el("button", "btn", "Full Disk Access…"));
+  fd.title = "Last resort. Every command in your chats could then also read your mail, messages and browser data.";
+  fd.onclick = () =>
+    void ask("Use this only if Files and Folders doesn't help.\n\nFull Disk Access also lets every command in your chats read your mail, messages and browser data.", {
+      title: "Open Full Disk Access?",
+      kind: "warning",
+      okLabel: "Open Settings",
+      cancelLabel: "Cancel",
+    }).then((ok) => ok && invoke("open_privacy_settings", { page: "full_disk" }));
   const again = b.appendChild(el("button", "btn", "Check again"));
   again.onclick = () => void checkFolderAccess();
   b.hidden = false;
@@ -1749,6 +1804,9 @@ function onMenu(id: string) {
       if (S.view === "today") setView("chat");
       else void openToday();
       break;
+    case "voice_input":
+      toggleVoice();
+      break;
     case "toggle_review":
       if (S.view === "chat" && reviewTarget()) setReview(!S.reviewOpen);
       break;
@@ -1816,6 +1874,8 @@ function onMenu(id: string) {
 
 async function init() {
   initLayout(() => render());
+  // After a reload of the page, nothing may still be listening.
+  void invoke("voice_cancel", { run: Date.now() });
   await listen<string>("menu", (e) => onMenu(e.payload));
   await listen<{ chatId: string; state: string }>("chat-state", (e) => {
     const c = chatById(e.payload.chatId);
@@ -1915,6 +1975,12 @@ async function init() {
     void refreshHistory();
     void refreshExternal();
     refreshProjectSummaries();
+  });
+  $("title-voice").append(icon("mic", 15));
+  $("title-voice").addEventListener("click", toggleVoice);
+  void invoke<boolean>("voice_supported").then((ok) => {
+    S.voiceOk = ok;
+    renderVoiceButton();
   });
   $("title-review").addEventListener("click", () => setReview(!S.reviewOpen));
   // Process list check for external sessions: every 5 s, only while focused.

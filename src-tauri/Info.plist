@@ -12,5 +12,7 @@
   <string>Claude Deck runs Claude Code in project folders you open, including folders on external drives.</string>
   <key>NSNetworkVolumesUsageDescription</key>
   <string>Claude Deck runs Claude Code in project folders you open, including folders on network drives.</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>A command in one of your Claude Code chats wants to control another app.</string>
 </dict>
 </plist>

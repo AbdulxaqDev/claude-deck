@@ -2,7 +2,7 @@
 
 Thanks for helping! Claude Deck is a small project; keep changes focused.
 
-1. Requirements: macOS, Rust (stable), Node.js 20+, Xcode command line tools.
+1. Requirements: macOS, Rust (stable), Node.js 20+, Xcode command line tools 26+.
 2. `npm ci` then `npm run tauri dev` to run the app with hot reload.
 3. Before opening a PR run:
    ```sh
@@ -44,6 +44,11 @@ instead of to each build, so they survive updates. The release job needs the
 secrets `MACOS_CERT_P12` (base64 of the .p12) and `MACOS_CERT_PASSWORD`, and
 refuses to publish an app signed with any other certificate.
 
-Locally, `npm run app` signs the Dev build with the same certificate when
-`~/.claude-deck-signing/deck.keychain-db` exists; otherwise it is ad-hoc signed.
-Never commit anything from `~/.claude-deck-signing`.
+The release key must not stay on a development Mac: every program there, including a
+command in a chat, could sign itself as Claude Deck and use its permissions. Keep it in
+the GitHub secrets and in an offline backup.
+
+Locally, `npm run app` uses a separate, harmless certificate when
+`~/.claude-deck-dev-signing/deck.keychain-db` exists (create it with
+`scripts/dev-cert.sh`); otherwise the Dev build is ad-hoc signed and macOS asks for its
+permissions again after every build. Never commit anything from that folder.

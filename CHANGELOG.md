@@ -4,6 +4,23 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.8.0] - 2026-12-18
+
+### Added
+- **Voice input** (⌘⇧D, or the microphone at the top right): speak, see the words appear, and
+  press Enter to put them into your message. Nothing is sent by itself. It uses Apple's
+  on-device speech engine, works offline, and needs macOS 26 or newer. English only for now.
+- Code words are corrected: "NPM" becomes npm, and "the get user by id function" becomes
+  getUserById when your project has that name.
+
+### Security
+- The microphone belongs to a small separate helper ("Claude Deck Voice") with its own macOS
+  permission, so commands that Claude runs in a chat don't get microphone access through Deck.
+- Deck and the helper use Apple's hardened runtime: other programs can't load code into them.
+- When macOS blocks a folder, Deck now suggests Files and Folders first, and explains what Full
+  Disk Access would give to the commands in your chats.
+- A named pipe placed among Claude's files can no longer freeze the Running panel.
+
 ## [0.7.1] - 2026-12-18
 
 ### Fixed

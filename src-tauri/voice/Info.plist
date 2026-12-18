@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>io.github.claudedeck.voice</string>
+  <key>CFBundleName</key>
+  <string>Claude Deck Voice</string>
+  <key>CFBundleDisplayName</key>
+  <string>Claude Deck Voice</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Turns what you say into text for your chat. Your voice stays on this Mac and is never saved.</string>
+</dict>
+</plist>

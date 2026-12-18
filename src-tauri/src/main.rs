@@ -18,6 +18,8 @@ mod sysmon;
 mod transcript;
 mod unsaid;
 mod validate;
+mod voice;
+mod words;
 
 use history::{HistoryCache, SessionInfo};
 use notify::{RecursiveMode, Watcher};
@@ -303,6 +305,9 @@ fn open_privacy_settings(page: String) -> Result<(), String> {
         "full_disk" => "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
         "files" => {
             "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders"
+        }
+        "microphone" => {
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
         }
         _ => return Err("unknown settings page".into()),
     };
@@ -823,6 +828,8 @@ fn build_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
         .paste()
         .separator()
         .item(&item("select_all", "Select All", "CmdOrCtrl+A")?)
+        .separator()
+        .item(&item("voice_input", "Voice Input", "CmdOrCtrl+Shift+D")?)
         .build()?;
     let mut chats = SubmenuBuilder::new(app, "Chats")
         .item(&item("prev_chat", "Previous Chat", "CmdOrCtrl+Shift+[")?)
@@ -884,6 +891,7 @@ fn main() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_notification::init())
         .manage(sysmon::Monitor::default())
+        .manage(voice::Voice::default())
         .setup(|app| {
             let handle = app.handle().clone();
             let home = std::env::var_os("HOME")
@@ -996,12 +1004,18 @@ fn main() {
             activity::chat_activity,
             activity::activity_output,
             sysmon::sysmon_sample,
+            voice::voice_supported,
+            voice::voice_start,
+            voice::voice_install,
+            voice::voice_stop,
+            voice::voice_cancel,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Claude Deck");
 
     app.run(|app, event| {
         if let RunEvent::Exit = event {
+            app.state::<voice::Voice>().cancel(u64::MAX);
             if let Some(st) = app.try_state::<AppState>() {
                 st.approvals.release_chat(None);
                 st.pty.kill_all();

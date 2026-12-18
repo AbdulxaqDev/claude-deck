@@ -97,6 +97,20 @@ jobs:
           echo "$req"
           leaf="$(tr 'A-F' 'a-f' <<<"$EXPECTED_CERT_SHA1")"
           grep -Eq "certificate (leaf|root) = H\"$leaf\"" <<<"$req"
+          codesign --verify --deep --strict "$chk"/*.app
+          # Only the voice helper may use the microphone, and nothing may be loaded into either.
+          app="$(echo "$chk"/*.app)"
+          helper="$app/Contents/Helpers/Claude Deck Voice"
+          codesign --verify --strict -R="identifier \"io.github.claudedeck.voice\" and certificate leaf = H\"$leaf\"" "$helper"
+          for f in "$app" "$helper"; do
+            info="$(codesign -dvv "$f" 2>&1)"
+            grep -Eq 'flags=0x[0-9a-f]+\([a-z,]*runtime' <<<"$info"
+          done
+          mic='com.apple.security.device.audio-input'
+          grep -q "$mic" <<<"$(codesign -d --entitlements - --xml "$helper" 2>/dev/null)"
+          if grep -Eq "$mic|allow-dyld|disable-library-validation|get-task-allow" <<<"$(codesign -d --entitlements - --xml "$app" 2>/dev/null)"; then
+            echo "::error::Claude Deck has an entitlement it must not have"; exit 1
+          fi
           cd release-assets
           shasum -a 256 -- * > SHA256SUMS.txt
           cat SHA256SUMS.txt
