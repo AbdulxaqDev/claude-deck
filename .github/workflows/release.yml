@@ -100,7 +100,7 @@ jobs:
           codesign --verify --deep --strict "$chk"/*.app
           # Only the voice helper may use the microphone, and nothing may be loaded into either.
           app="$(echo "$chk"/*.app)"
-          helper="$app/Contents/Helpers/Claude Deck Voice"
+          helper="$app/Contents/Helpers/Claude Deck Voice.app"
           codesign --verify --strict -R="identifier \"io.github.claudedeck.voice\" and certificate leaf = H\"$leaf\"" "$helper"
           for f in "$app" "$helper"; do
             info="$(codesign -dvv "$f" 2>&1)"

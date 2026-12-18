@@ -365,6 +365,11 @@ func record(_ t: SpeechTranscriber, _ session: Session) async {
 signal(SIGPIPE, SIG_IGN)
 let args = Array(CommandLine.arguments.dropFirst())
 #if VOICE_TEST
+  if args.first == "status" {
+    disclaimDeck()
+    emit(["type": "status", "microphone": AVCaptureDevice.authorizationStatus(for: .audio).rawValue])
+    exit(0)
+  }
   if args.count == 2, args[0] == "file" {
     await transcribe(args[1])
     exit(0)

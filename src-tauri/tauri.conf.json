@@ -49,7 +49,7 @@
       "hardenedRuntime": true,
       "entitlements": "app.entitlements",
       "files": {
-        "Helpers/Claude Deck Voice": "binaries/Claude Deck Voice"
+        "Helpers/Claude Deck Voice.app": "binaries/Claude Deck Voice.app"
       },
       "minimumSystemVersion": "11.0"
     },

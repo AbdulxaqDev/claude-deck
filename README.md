@@ -443,6 +443,8 @@ What Claude Deck can do on your Mac, and where it writes:
   confirm **Take over**. It checks the PID and start time again right before signalling.
 - **Writes:**
   - `~/Library/Application Support/io.github.claudedeck/state.json` (0600)
+  - `~/Library/Application Support/io.github.claudedeck/voice/`: a copy of the voice helper,
+    checked against the signed original each time you use voice input
   - `~/.claude-deck/` (0700): the hook helper and the status socket
   - `~/.claude/settings.json`, only when you enable live status. This uses a one-time
     0600 backup, an atomic replace that keeps the file's mode (and a symlink, if it is

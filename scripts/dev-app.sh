@@ -26,6 +26,7 @@ if [ -f "$kc" ] && [ -f "$sign_dir/keychain-password.txt" ]; then
   fi
 fi
 
+export CLAUDE_DECK_DEV=1
 npx tauri build --bundles app --config '{
   "productName": "Claude Deck Dev",
   "identifier": "io.github.claudedeck.dev",

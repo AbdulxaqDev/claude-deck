@@ -5,12 +5,19 @@
 use crate::words::{fix, Glossary};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, RwLock};
 use tauri::ipc::Channel;
 
-const HELPER: &str = "Claude Deck Voice";
+const APP: &str = "Claude Deck Voice.app";
+const PROGRAM: &str = "Contents/MacOS/Claude Deck Voice";
+const FILES: [&str; 4] = [
+    PROGRAM,
+    "Contents/Info.plist",
+    "Contents/Resources/icon.icns",
+    "Contents/_CodeSignature/CodeResources",
+];
 /// More than ten minutes of speech; a longer line means something is wrong.
 const MAX_LINE: u64 = 256 * 1024;
 
@@ -42,11 +49,11 @@ impl Voice {
     fn start(
         &self,
         run: u64,
+        exe: &Path,
         mode: &str,
         names: Arc<RwLock<Glossary>>,
         out: Channel<Value>,
     ) -> Result<(), String> {
-        let exe = helper().ok_or("Voice input is missing from this copy of Claude Deck.")?;
         let mut slot = self.0.lock().unwrap();
         if run <= slot.cancelled {
             return Err("cancelled".into());
@@ -160,11 +167,55 @@ fn event(line: &[u8], names: &Glossary) -> Option<Value> {
     })
 }
 
-/// The helper inside this app (Contents/Helpers), never one from PATH.
+/// Where the helper runs from, ready to use.
+///
+/// It must not run inside Claude Deck.app: macOS would count it as Claude Deck, and the
+/// microphone permission would belong to Deck and every command in its chats. The copy in
+/// Deck's own folder is compared with the signed original every time.
+fn install(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    use tauri::Manager;
+    let from = helper().ok_or("Voice input is missing from this copy of Claude Deck.")?;
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    copy_app(&from, &dir.join("voice"))
+        .map_err(|e| format!("Voice input could not be prepared: {e}"))
+}
+
+fn copy_app(from: &Path, dir: &Path) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    const MAX: u64 = 16 * 1024 * 1024;
+    crate::fsutil::ensure_private_dir(dir)?;
+    let to = dir.join(APP);
+    let mut files = vec![];
+    for f in FILES {
+        files.push((f, crate::fsutil::read_file(&from.join(f), MAX)?));
+    }
+    let same = files.iter().all(|(f, want)| {
+        crate::fsutil::read_file(&to.join(f), MAX).is_ok_and(|have| have == *want)
+    });
+    if !same {
+        let tmp = dir.join(format!("new-{}", crate::fsutil::random_suffix()));
+        for (f, data) in &files {
+            let p = tmp.join(f);
+            std::fs::create_dir_all(p.parent().unwrap_or(&tmp))?;
+            // Written, not copied: the download mark of Claude Deck must not come along.
+            std::fs::write(&p, data)?;
+        }
+        std::fs::set_permissions(tmp.join(PROGRAM), std::fs::Permissions::from_mode(0o700))?;
+        match std::fs::symlink_metadata(&to) {
+            Ok(m) if m.is_dir() => std::fs::remove_dir_all(&to)?,
+            Ok(_) => std::fs::remove_file(&to)?,
+            Err(_) => {}
+        }
+        std::fs::rename(&tmp, &to)?;
+    }
+    Ok(to.join(PROGRAM))
+}
+
+/// The signed original inside this app (Contents/Helpers), never one from PATH.
 fn helper() -> Option<PathBuf> {
     let p = std::env::current_exe().ok()?.canonicalize().ok()?;
     let contents = p.parent()?.parent()?;
-    Some(contents.join("Helpers").join(HELPER)).filter(|p| p.is_file())
+    Some(contents.join("Helpers").join(APP)).filter(|p| p.join(PROGRAM).is_file())
 }
 
 /// Apple's on-device engine needs macOS 26.
@@ -208,13 +259,15 @@ pub async fn voice_start(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<crate::AppState>();
         let root = crate::allowed_project(&state, &project)?;
+        let exe = install(&app)?;
         let names = Arc::new(RwLock::new(Glossary::default()));
         let filled = names.clone();
         std::thread::spawn(move || {
             let g = Glossary::scan(&root);
             *filled.write().unwrap() = g;
         });
-        app.state::<Voice>().start(run, "listen", names, events)
+        app.state::<Voice>()
+            .start(run, &exe, "listen", names, events)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -222,12 +275,19 @@ pub async fn voice_start(
 
 /// Download Apple's language file (only after the user clicked Download).
 #[tauri::command]
-pub fn voice_install(
-    voice: tauri::State<Voice>,
+pub async fn voice_install(
+    app: tauri::AppHandle,
     run: u64,
     events: Channel<Value>,
 ) -> Result<(), String> {
-    voice.start(run, "install", Arc::default(), events)
+    use tauri::Manager;
+    tauri::async_runtime::spawn_blocking(move || {
+        let exe = install(&app)?;
+        app.state::<Voice>()
+            .start(run, &exe, "install", Arc::default(), events)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Finish: the helper answers with "done" and the whole text.
@@ -280,6 +340,25 @@ mod tests {
     fn a_crash_or_endless_line_is_an_error() {
         assert!(!run("{\"type\":\"ready\"}\n").1);
         assert!(!run(&"x".repeat(MAX_LINE as usize + 10)).1);
+    }
+
+    #[test]
+    fn the_copy_is_repaired_when_it_was_changed() {
+        let d = tempfile::tempdir().unwrap();
+        let from = d.path().join(APP);
+        for f in FILES {
+            std::fs::create_dir_all(from.join(f).parent().unwrap()).unwrap();
+            std::fs::write(from.join(f), f).unwrap();
+        }
+        let dir = d.path().join("voice");
+        let exe = copy_app(&from, &dir).unwrap();
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), PROGRAM);
+        std::fs::write(&exe, "something else").unwrap();
+        std::fs::write(dir.join(APP).join("Contents/extra"), "x").unwrap();
+        assert_eq!(copy_app(&from, &dir).unwrap(), exe);
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), PROGRAM);
+        assert!(!dir.join(APP).join("Contents/extra").exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     }
 
     #[test]
