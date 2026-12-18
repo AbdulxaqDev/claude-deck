@@ -21,19 +21,42 @@ const FLUSH_INTERVAL: Duration = Duration::from_millis(8);
 const MAX_BATCH: usize = 512 * 1024;
 const READ_BUF: usize = 64 * 1024;
 
+/// Finds a Claude that really starts, and leaves it in `$deck_claude`.
+/// A Mac can have several copies, and the first on PATH can be broken (npm 12
+/// skips install scripts, which leaves a stub that only prints an error), so
+/// each copy must answer `--version` first. That takes about 10 ms. If none
+/// works, the first one found is used, so that its own error is shown.
+/// Common install locations are added as a fallback (login shells don't read
+/// ~/.zshrc, where some installers add ~/.local/bin).
+macro_rules! pick_claude {
+    () => {
+        r#"PATH="$PATH:$HOME/.local/bin:$HOME/.claude/local:/opt/homebrew/bin:/usr/local/bin"; export PATH
+deck_claude=
+for c in claude "$HOME/.local/bin/claude" "$HOME/.claude/local/claude" /opt/homebrew/bin/claude /usr/local/bin/claude; do
+  command -v "$c" >/dev/null 2>&1 || continue
+  if "$c" --version </dev/null >/dev/null 2>&1; then deck_claude=$c; break; fi
+done
+if [ -z "$deck_claude" ] && command -v claude >/dev/null 2>&1; then deck_claude=claude; fi
+"#
+    };
+}
+
 /// Shell snippet run via `$SHELL -l -c`. "$@" are the claude arguments.
-/// Common install locations are appended to PATH as a fallback (login shells
-/// don't read ~/.zshrc, where some installers add ~/.local/bin).
-const LAUNCHER: &str = r#"PATH="$PATH:$HOME/.local/bin:$HOME/.claude/local:/opt/homebrew/bin:/usr/local/bin"; export PATH
-if command -v claude >/dev/null 2>&1; then
-  claude "$@"
+const LAUNCHER: &str = concat!(
+    pick_claude!(),
+    r#"if [ -n "$deck_claude" ]; then
+  "$deck_claude" "$@"
 else
   printf '\r\n\033[1;31mClaude Code (the `claude` command) was not found on your PATH.\033[0m\r\nInstall it: https://docs.anthropic.com/en/docs/claude-code\r\n\r\n'
 fi
-exec "$CLAUDE_DECK_SHELL" -l"#;
+exec "$CLAUDE_DECK_SHELL" -l"#
+);
 
-/// Shell used to check for the claude binary (same PATH logic as LAUNCHER).
-pub const CHECK_SCRIPT: &str = r#"PATH="$PATH:$HOME/.local/bin:$HOME/.claude/local:/opt/homebrew/bin:/usr/local/bin"; command -v claude"#;
+/// Shell used to check for the claude binary (same choice as LAUNCHER).
+pub const CHECK_SCRIPT: &str = concat!(
+    pick_claude!(),
+    r#"[ -n "$deck_claude" ] && command -v "$deck_claude""#
+);
 
 /// The user's login shell, and a POSIX-compatible shell to run the launcher with.
 pub fn shells() -> (String, String) {
@@ -479,6 +502,56 @@ fn signal_group(pid: i32, sig: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs the launcher in a made-up home with the given copies of claude.
+    fn launch_with(name: &str, first: &str, native: Option<&str>) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("deck-pick-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let put = |dir: &str, body: &str| {
+            let d = root.join(dir);
+            std::fs::create_dir_all(&d).unwrap();
+            let f = d.join("claude");
+            std::fs::write(&f, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        put("npm", first);
+        if let Some(b) = native {
+            put(".local/bin", b);
+        }
+        let mut all = String::new();
+        for sh in ["/bin/sh", "/bin/zsh", "/bin/bash"] {
+            let out = std::process::Command::new(sh)
+                .args(["-c", LAUNCHER, "claude-deck", "--resume=a b"])
+                .env("HOME", &root)
+                .env(
+                    "PATH",
+                    format!("{}:/usr/bin:/bin", root.join("npm").display()),
+                )
+                .env("CLAUDE_DECK_SHELL", "/usr/bin/true")
+                .output()
+                .unwrap();
+            all.push_str(&String::from_utf8_lossy(&out.stdout));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        all
+    }
+
+    #[test]
+    fn skips_a_broken_claude() {
+        let broken = "echo broken; exit 1";
+        let good = |n: &str| format!("[ \"$1\" = --version ] || echo \"{n} $# $1\"");
+        let (npm, native) = (good("npm"), good("native"));
+        assert_eq!(
+            launch_with("broken", broken, Some(&native)),
+            "native 1 --resume=a b\n".repeat(3)
+        );
+        // A working first copy stays the choice.
+        assert_eq!(
+            launch_with("good", &npm, Some(&native)),
+            "npm 1 --resume=a b\n".repeat(3)
+        );
+    }
 
     #[test]
     fn launch_builds_only_session_flags() {

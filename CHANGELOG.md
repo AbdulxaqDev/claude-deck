@@ -28,6 +28,8 @@ All notable changes to this project are documented here. The format follows
 - A named pipe placed among Claude's files can no longer freeze the Running panel.
 
 ### Fixed
+- With two copies of Claude Code on the Mac, Deck could start a broken one ("claude native
+  binary not installed") and ignore the working one. It now uses the first copy that starts.
 - Claude Code's native installer runs under its version number (like "2.1.352"). Deck didn't
   recognize it, so replies from the Inbox and Up next were refused.
 
