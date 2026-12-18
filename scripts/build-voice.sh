@@ -13,7 +13,7 @@ if [ ! -f "$raw" ] || [ -n "$(/usr/bin/find voice ../scripts/build-voice.sh -new
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
   for arch in arm64 x86_64; do
-    xcrun --sdk macosx swiftc -O -swift-version 5 -warnings-as-errors -target "$arch-apple-macosx26.0" voice/main.swift \
+    xcrun --sdk macosx swiftc -O -swift-version 5 -warnings-as-errors -Wwarning DeprecatedDeclaration -target "$arch-apple-macosx26.0" voice/main.swift \
       -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker voice/Info.plist -o "$tmp/$arch"
   done
   lipo -create "$tmp/arm64" "$tmp/x86_64" -output "$raw"

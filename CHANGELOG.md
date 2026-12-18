@@ -10,6 +10,12 @@ All notable changes to this project are documented here. The format follows
 - **Voice input** (⌘⇧D, or the microphone at the top right): speak, see the words appear, and
   press Enter to put them into your message. Nothing is sent by itself. It uses Apple's
   on-device speech engine, works offline, and needs macOS 26 or newer. English only for now.
+- **Commands for Deck** (⌘⇧Space, or the >_ button): say or type "open project …",
+  "open … chat", "new chat called …", "inbox", "dark theme", "next chat" and more. Deck tells
+  the speech engine your project and chat names, matches what it heard by spelling and sound,
+  asks when it isn't sure, and remembers your choice. When the rules find nothing, Apple's
+  on-device model can suggest a command, which you confirm with Enter (can be turned off).
+  Commands can only open things or start an empty chat: never delete, close, allow or send.
 - Code words are corrected: "NPM" becomes npm, and "the get user by id function" becomes
   getUserById when your project has that name.
 

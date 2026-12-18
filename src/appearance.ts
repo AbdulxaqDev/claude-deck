@@ -100,6 +100,11 @@ function setMode(mode: Prefs["mode"]) {
 }
 
 /** ⌘⇧L: the other kind of theme (your last light or dark choice). */
+/** Change to your dark or your light theme. */
+export function setDark(dark: boolean): ThemeDef {
+  return currentTheme().dark === dark ? currentTheme() : toggleLightDark();
+}
+
 export function toggleLightDark(): ThemeDef {
   const now = currentTheme();
   prefs.mode = "fixed";

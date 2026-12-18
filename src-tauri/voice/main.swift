@@ -8,13 +8,18 @@
 // Audio stays in memory: nothing is written to disk and there is no network code.
 // The only download is Apple's language file, and only after `install`.
 //
-// Usage: helper listen | install
-//   stdin:  "stop" = finish and return the text; "cancel" or end of input = quit.
+// Usage: helper listen | command | understand | install
+//   listen      write down what is said, until "stop"
+//   command     one short command; knows the user's project and chat names, stops by itself
+//   understand  no microphone: ask Apple's on-device model which command a sentence means
+//   stdin:  for command and understand, first a line of JSON with names (and the sentence);
+//           then "stop" = finish and return the text; "cancel" or end of input = quit.
 //   stdout: one JSON object per line.
 import AVFoundation
 import CryptoKit
 import Darwin
 import Foundation
+import FoundationModels
 import Security
 import Speech
 
@@ -165,6 +170,14 @@ final class Mic: @unchecked Sendable {
   private var started = Date()
   private var heard = false
   private var warned = false
+  private let loudLock = NSLock()
+  private var lastLoud = Date()
+  /// Seconds since the last sound that could be speech.
+  var quiet: Double {
+    loudLock.lock()
+    defer { loudLock.unlock() }
+    return Date().timeIntervalSince(lastLoud)
+  }
 
   init(target: AVAudioFormat, sink: @escaping (AVAudioPCMBuffer) -> Void) {
     self.target = target
@@ -226,6 +239,11 @@ final class Mic: @unchecked Sendable {
       warned = true
       emit(["type": "quiet"])
     }
+    if db > -42 {
+      loudLock.lock()
+      lastLoud = Date()
+      loudLock.unlock()
+    }
     let now = ProcessInfo.processInfo.systemUptime
     if now - lastLevel < 1.0 / 30 { return }
     lastLevel = now
@@ -240,6 +258,7 @@ final class Session: @unchecked Sendable {
   private let lock = NSLock()
   private var reason: String?
   private var lastWords = Date()
+  private var any = false
 
   func stop(_ why: String) {
     lock.lock()
@@ -255,6 +274,17 @@ final class Session: @unchecked Sendable {
     lock.lock()
     defer { lock.unlock() }
     lastWords = Date()
+    any = true
+  }
+  func reset() {
+    lock.lock()
+    defer { lock.unlock() }
+    lastWords = Date()
+  }
+  var heardWords: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return any
   }
   var silent: Double {
     lock.lock()
@@ -287,9 +317,10 @@ func follow(_ t: SpeechTranscriber, _ session: Session) async throws -> String {
 }
 
 func install() async {
-  let t = await makeTranscriber()
+  var t: [any SpeechModule] = [await makeTranscriber()]
+  if let d = await makeDictation() { t.append(d) }
   do {
-    if let req = try await AssetInventory.assetInstallationRequest(supporting: [t]) {
+    if let req = try await AssetInventory.assetInstallationRequest(supporting: t) {
       let progress = req.progress
       let ticker = Task {
         while !Task.isCancelled {
@@ -314,7 +345,7 @@ func listen(_ session: Session) async {
   fail("needs_download")
 }
 
-func record(_ t: SpeechTranscriber, _ session: Session) async {
+func askForMicrophone() async {
   switch AVCaptureDevice.authorizationStatus(for: .audio) {
   case .authorized: break
   case .notDetermined:
@@ -322,13 +353,17 @@ func record(_ t: SpeechTranscriber, _ session: Session) async {
     if await !AVCaptureDevice.requestAccess(for: .audio) { fail("denied") }
   default: fail("denied")
   }
+}
+
+func record(_ t: SpeechTranscriber, _ session: Session) async {
+  await askForMicrophone()
   let analyzer = SpeechAnalyzer(modules: [t])
   guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [t]) else { fail("unsupported") }
   let (stream, feed) = AsyncStream<AnalyzerInput>.makeStream()
   let mic = Mic(target: format) { feed.yield(AnalyzerInput(buffer: $0)) }
   do { try mic.start() } catch { fail("microphone") }
   let begun = Date()
-  session.words()
+  session.reset()
   emit(["type": "ready"])
   do {
     let text = Task { try await follow(t, session) }
@@ -345,7 +380,200 @@ func record(_ t: SpeechTranscriber, _ session: Session) async {
   } catch { fail("speech") }
 }
 
+// MARK: commands
+
+/// The engine of macOS dictation. It can be told which names to expect.
+func makeDictation() async -> DictationTranscriber? {
+  guard let locale = await DictationTranscriber.supportedLocale(equivalentTo: Locale(identifier: "en-US")) else { return nil }
+  return DictationTranscriber(
+    locale: locale, contentHints: [.shortForm], transcriptionOptions: [],
+    reportingOptions: [.volatileResults, .alternativeTranscriptions], attributeOptions: [])
+}
+
+struct Names: Decodable {
+  var text: String?
+  var projects: [String]
+  var chats: [String]
+}
+
+func expect(_ n: Names) -> AnalysisContext {
+  let c = AnalysisContext()
+  // Whole commands work better than bare names. Short list: the likeliest come first.
+  c.contextualStrings = [
+    .general: n.projects.prefix(40).flatMap { [$0, "open project \($0)"] } + n.chats.prefix(40).flatMap { [$0, "open the \($0) chat"] }
+  ]
+  return c
+}
+
+/// Joins the pieces of a result and keeps the engine's other guesses.
+final class Guesses: @unchecked Sendable {
+  private var found: [(range: CMTimeRange, texts: [String])] = []
+  private var pieces: [[String]] { found.map(\.texts) }
+  var best: String { pieces.map { $0[0] }.joined().trimmingCharacters(in: .whitespaces) }
+  /// The engine may send the same stretch of time again: the newer result replaces it.
+  func add(_ alternatives: [String], _ range: CMTimeRange) {
+    guard let f = alternatives.first, !f.isEmpty else { return }
+    found.removeAll { $0.range == range || $0.range.intersection(range).duration > .zero }
+    found.append((range, alternatives))
+    found.sort { $0.range.start < $1.range.start }
+  }
+  /// The best text, then the same text with one piece exchanged.
+  var all: [String] {
+    var out = [best]
+    for (i, p) in pieces.enumerated() {
+      for a in p.dropFirst() {
+        var v = pieces.map { $0[0] }
+        v[i] = a
+        out.append(v.joined().trimmingCharacters(in: .whitespaces))
+      }
+    }
+    return out
+  }
+}
+
+/// Both engines listen: one knows the names, the other is better with ordinary words.
+func command(_ names: Names, _ session: Session, source: (AVAudioFormat) async throws -> (AsyncStream<AnalyzerInput>, () async -> Void)) async {
+  let plain = await makeTranscriber()
+  guard let named = await makeDictation() else { fail("unsupported") }
+  if (try? await AssetInventory.assetInstallationRequest(supporting: [plain, named])) != nil { fail("needs_download") }
+  let analyzer = SpeechAnalyzer(modules: [plain, named])
+  guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [plain, named]) else { fail("unsupported") }
+  do {
+    try await analyzer.setContext(expect(names))
+    let (stream, wait) = try await source(format)
+    let a = Task { () -> Guesses in
+      let g = Guesses()
+      var last = ""
+      for try await r in named.results {
+        let s = String(r.text.characters)
+        if r.isFinal { g.add(r.alternatives.map { String($0.characters) }, r.range) }
+        let now = r.isFinal ? g.best : g.best + s
+        if now != last, !now.trimmingCharacters(in: .whitespaces).isEmpty {
+          last = now
+          session.words()
+          emit(["type": "text", "final": r.isFinal ? now : "", "partial": r.isFinal ? "" : now])
+        }
+      }
+      return g
+    }
+    let b = Task { () -> String in
+      var s = ""
+      for try await r in plain.results where r.isFinal { s += String(r.text.characters) }
+      return s.trimmingCharacters(in: .whitespaces)
+    }
+    try await analyzer.start(inputSequence: stream)
+    await wait()
+    try await analyzer.finalizeAndFinishThroughEndOfInput()
+    let g = try await a.value
+    let p = try await b.value
+    var texts: [String] = []
+    for t in [g.best, p] + g.all where !t.isEmpty && !texts.contains(t) { texts.append(t) }
+    emit(["type": "done", "text": p.isEmpty ? g.best : p, "guesses": Array(texts.prefix(10)), "reason": session.stopReason ?? "stop"])
+  } catch { fail("speech") }
+}
+
+func micSource(_ session: Session) -> (AVAudioFormat) async throws -> (AsyncStream<AnalyzerInput>, () async -> Void) {
+  { format in
+    await askForMicrophone()
+    let (stream, feed) = AsyncStream<AnalyzerInput>.makeStream()
+    let mic = Mic(target: format) { feed.yield(AnalyzerInput(buffer: $0)) }
+    do { try mic.start() } catch { fail("microphone") }
+    let begun = Date()
+    session.reset()
+    emit(["type": "ready"])
+    return (
+      stream,
+      {
+        while session.stopReason == nil {
+          try? await Task.sleep(for: .milliseconds(50))
+          let s = session.silent
+          // Finished speaking: no new words, and the room is quiet again.
+          if session.heardWords, (s > 1.2 && mic.quiet > 0.8) || s > 3 { session.stop("pause") }
+          if !session.heardWords, s > 12 { session.stop("silence") }
+          if Date().timeIntervalSince(begun) > 30 { session.stop("limit") }
+        }
+        mic.stop()
+        feed.finish()
+      }
+    )
+  }
+}
+
+// MARK: Apple's on-device model
+
+struct Chosen: Error {
+  var action: String
+  var value: String
+}
+
+/// One thing the model may choose. Choosing ends the conversation: the model cannot do
+/// anything itself, and Claude Deck shows the choice and waits for Enter.
+struct Choice: Tool {
+  let name: String
+  let description: String
+  let parameters: GenerationSchema
+
+  /// `values` nil = free text, otherwise only these can be chosen.
+  init(_ name: String, _ description: String, _ values: [String]?) throws {
+    self.name = name
+    self.description = description
+    let v = values.map { DynamicGenerationSchema(name: name + "Value", anyOf: $0) } ?? DynamicGenerationSchema(type: String.self)
+    parameters = try GenerationSchema(
+      root: DynamicGenerationSchema(name: name, properties: [.init(name: "value", schema: v)]), dependencies: [])
+  }
+  func call(arguments: GeneratedContent) async throws -> String {
+    throw Chosen(action: name, value: try arguments.value(String.self, forProperty: "value"))
+  }
+}
+
+func understand(_ n: Names) async {
+  guard case .available = SystemLanguageModel.default.availability else { fail("no_model") }
+  func result(_ action: String, _ value: String) { emit(["type": "command", "action": action, "value": value]) }
+  do {
+    var tools: [any Tool] = [
+      try Choice("newChat", "Start a new chat with a spoken name", nil),
+      try Choice("showPage", "Show a page of this app", ["inbox", "today", "review", "system", "keys", "news", "attention"]),
+      try Choice("setTheme", "Change this app's own colors", ["dark", "light"]),
+      try Choice("notACommand", "The sentence is not a command for this app", ["none"]),
+    ]
+    // The model has little room: the most recent names only.
+    if !n.projects.isEmpty { tools.append(try Choice("openProject", "Open one of the user's projects", Array(n.projects.prefix(40)))) }
+    if !n.chats.isEmpty { tools.append(try Choice("openChat", "Open one of the user's chats", Array(n.chats.prefix(40)))) }
+    let rules = """
+      The sentence is a command for the app ONLY if it asks to show, open or switch to a project, a chat or a page of this app, or to start a new chat. Anything that asks to change code, files, pages of a website, or to explain, build, fix, add, delete or create something is a message for a programmer.
+      Speech recognition makes mistakes: pick the name that sounds closest.
+      Pages: inbox = what needs me or waits for my answer. today = what was done today. review = what the current chat changed. system = computer load, memory and temperature. keys = keyboard shortcuts. news = what is new in this app. attention = the next chat that needs me.
+      Always call exactly one tool.
+      """
+    _ = try await LanguageModelSession(tools: tools, instructions: rules)
+      .respond(to: n.text ?? "", options: GenerationOptions(sampling: .greedy))
+    result("none", "")
+  } catch let e as LanguageModelSession.ToolCallError {
+    if let c = e.underlyingError as? Chosen { result(c.action, c.value) } else { result("none", "") }
+  } catch { result("none", "") }
+}
+
 #if VOICE_TEST
+  /// Test builds only: the same as `command`, from a sound file.
+  func commandFile(_ file: String, _ names: Names) async {
+    await command(names, Session()) { format in
+      let f = try AVAudioFile(forReading: URL(fileURLWithPath: file))
+      let (stream, feed) = AsyncStream<AnalyzerInput>.makeStream()
+      let whole = AVAudioPCMBuffer(pcmFormat: f.processingFormat, frameCapacity: AVAudioFrameCount(f.length))!
+      try f.read(into: whole)
+      let conv = AVAudioConverter(from: f.processingFormat, to: format)!
+      let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(Double(f.length) * format.sampleRate / f.processingFormat.sampleRate) + 4096)!
+      var used = false
+      conv.convert(to: out, error: nil) { _, s in
+        s.pointee = used ? .endOfStream : .haveData
+        defer { used = true }
+        return used ? nil : whole
+      }
+      feed.yield(AnalyzerInput(buffer: out))
+      return (stream, { feed.finish() })
+    }
+  }
+
   /// Test builds only: transcribe a sound file instead of the microphone.
   func transcribe(_ file: String) async {
     let t = await makeTranscriber()
@@ -370,6 +598,11 @@ let args = Array(CommandLine.arguments.dropFirst())
     emit(["type": "status", "microphone": AVCaptureDevice.authorizationStatus(for: .audio).rawValue])
     exit(0)
   }
+  if let mode = args.first, mode == "command-file" || mode == "understand-test" {
+    let n = try! JSONDecoder().decode(Names.self, from: Data(readLine()!.utf8))
+    if mode == "understand-test" { await understand(n) } else { for f in args.dropFirst() { await commandFile(f, n) } }
+    exit(0)
+  }
   if args.count == 2, args[0] == "file" {
     await transcribe(args[1])
     exit(0)
@@ -377,6 +610,12 @@ let args = Array(CommandLine.arguments.dropFirst())
 #endif
 guard startedByDeck() else { fail("not_allowed") }
 disclaimDeck()
+
+/// The names are private, so they come through the pipe and not as arguments, which
+/// every program on this Mac could read.
+let wantsNames = args.first == "command" || args.first == "understand"
+let names: Names? = wantsNames ? readLine().flatMap { try? JSONDecoder().decode(Names.self, from: Data($0.utf8)) } : nil
+if wantsNames, names == nil { fail("usage") }
 
 let session = Session()
 Thread.detachNewThread {
@@ -388,6 +627,8 @@ Thread.detachNewThread {
 }
 switch args.first {
 case "listen": await listen(session)
+case "command": await command(names!, session, source: micSource(session))
+case "understand": await understand(names!)
 case "install": await install()
 default: fail("usage")
 }

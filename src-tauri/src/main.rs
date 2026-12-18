@@ -3,6 +3,7 @@
 
 mod activity;
 mod approvals;
+mod commands;
 mod external;
 mod fsutil;
 mod history;
@@ -830,6 +831,11 @@ fn build_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
         .item(&item("select_all", "Select All", "CmdOrCtrl+A")?)
         .separator()
         .item(&item("voice_input", "Voice Input", "CmdOrCtrl+Shift+D")?)
+        .item(&item(
+            "command",
+            "Tell Deck What to Do…",
+            "CmdOrCtrl+Shift+Space",
+        )?)
         .build()?;
     let mut chats = SubmenuBuilder::new(app, "Chats")
         .item(&item("prev_chat", "Previous Chat", "CmdOrCtrl+Shift+[")?)
@@ -1009,6 +1015,9 @@ fn main() {
             voice::voice_install,
             voice::voice_stop,
             voice::voice_cancel,
+            voice::voice_command,
+            voice::voice_understand,
+            commands::command_match,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Claude Deck");

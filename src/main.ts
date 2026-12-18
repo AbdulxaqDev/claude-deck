@@ -1,5 +1,5 @@
 import "./styles.css";
-import { openAppearance, toggleLightDark } from "./appearance";
+import { openAppearance, setDark, toggleLightDark } from "./appearance";
 import { initLayout, toggleSidebar } from "./layout";
 import { shortcutsPage } from "./keys";
 import { invoke, Channel } from "@tauri-apps/api/core";
@@ -21,6 +21,7 @@ import { Activity, type ActChat } from "./activity";
 import { SystemMonitor } from "./monitor";
 import { Notifier } from "./notify";
 import { VoiceInput } from "./voice";
+import type { Action, Lists, Named } from "./commands";
 import { icon } from "./icons";
 import {
   Sidebar,
@@ -617,7 +618,8 @@ function renderVoiceButton() {
   const b = $("title-voice");
   const c = activeChat();
   b.hidden = !S.voiceOk || S.view !== "chat" || !c || c.exited;
-  b.classList.toggle("on", voice.open);
+  b.classList.toggle("on", voice.openMode === "write");
+  $("title-command").classList.toggle("on", voice.openMode === "command");
 }
 
 function renderReviewButton() {
@@ -705,14 +707,82 @@ const voice = new VoiceInput($("main"), {
   insert: insertDictated,
   closed: () => focusActive(),
   changed: () => renderVoiceButton(),
+  target: () => {
+    const c = S.view === "chat" ? activeChat() : undefined;
+    return c && !c.exited ? { id: c.id, name: c.name, project: c.project } : null;
+  },
+  canListen: () => S.voiceOk,
+  lists: commandLists,
+  run: runCommand,
 });
 
 function toggleVoice() {
-  if (!S.voiceOk) return toast("Voice input needs macOS 26 or newer.");
   const c = activeChat();
-  if (voice.open) voice.toggle({ id: "", name: "", project: "" });
-  else if (S.view !== "chat" || !c || c.exited) toast("Open a running chat first, then speak.");
-  else voice.toggle({ id: c.id, name: c.name, project: c.project });
+  if (!S.voiceOk) toast("Voice input needs macOS 26 or newer.");
+  else if (!voice.open && (S.view !== "chat" || !c || c.exited)) toast("Open a running chat first, then speak.");
+  else voice.toggle("write");
+}
+
+/** Everything a command can open, the likeliest first. */
+function commandLists(): Lists {
+  const cur = S.current?.path;
+  const project = (path: string) => S.projects.find((p) => p.path === path)?.name;
+  const chats: Named[] = [...S.chats]
+    .sort((a, b) => Number(b.project === cur) - Number(a.project === cur))
+    .map((c) => ({ id: c.id, name: c.name, sub: project(c.project) }));
+  const open = new Set(S.chats.map((c) => c.sessionId));
+  for (const e of S.external) {
+    if (!open.has(e.sessionId)) chats.push({ id: EXT + e.sessionId, name: e.title, sub: e.terminal });
+    open.add(e.sessionId);
+  }
+  for (const s of S.history.slice(0, 200)) if (!open.has(s.sessionId)) chats.push({ id: `history:${s.sessionId}`, name: s.title, sub: "from History" });
+  return { projects: S.projects.map((p) => ({ id: p.path, name: p.name })), chats };
+}
+
+/** Carry out a command. Only harmless things: show something, or start an empty chat. */
+function runCommand(a: Action) {
+  switch (a.kind) {
+    case "project":
+      return void switchProject(a.id);
+    case "chat": {
+      const s = a.id.startsWith("history:") && S.history.find((x) => `history:${x.sessionId}` === a.id);
+      if (s) return void openHistory(s);
+      activateChat(a.id);
+      return focusActive();
+    }
+    case "newChat":
+      if (!S.current) return void pickProject();
+      if (S.view !== "chat") setView("chat");
+      return void createChat(a.name || `Chat ${projectChats().length + 1}`, null, !!a.name);
+    case "page":
+      break;
+  }
+  switch (a.id) {
+    case "inbox":
+    case "system":
+    case "keys":
+    case "news":
+      return setView(a.id);
+    case "today":
+      return void openToday();
+    case "themes":
+      return showThemes();
+    case "dark":
+    case "light":
+      return toast(`Theme: ${setDark(a.id === "dark").name}`);
+    case "next":
+      return cycle(1);
+    case "previous":
+      return cycle(-1);
+    case "attention":
+      return nextNeedingYou();
+    case "sidebar":
+      return toggleSidebar();
+    case "review":
+      if (S.view !== "chat") setView("chat");
+      if (reviewTarget()) setReview(true);
+      else toast("Open or start a chat first.");
+  }
 }
 
 /** Put dictated text into Claude's prompt. Never presses Enter. */
@@ -1804,6 +1874,9 @@ function onMenu(id: string) {
       if (S.view === "today") setView("chat");
       else void openToday();
       break;
+    case "command":
+      voice.toggle("command");
+      break;
     case "voice_input":
       toggleVoice();
       break;
@@ -1976,6 +2049,8 @@ async function init() {
     void refreshExternal();
     refreshProjectSummaries();
   });
+  $("title-command").append(icon("command", 15));
+  $("title-command").addEventListener("click", () => voice.toggle("command"));
   $("title-voice").append(icon("mic", 15));
   $("title-voice").addEventListener("click", toggleVoice);
   void invoke<boolean>("voice_supported").then((ok) => {

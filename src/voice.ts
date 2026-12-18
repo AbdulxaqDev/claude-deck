@@ -1,7 +1,9 @@
-// Voice input: a floating panel that shows what you say while you say it.
-// Nothing is ever sent by itself: the text goes into Claude's prompt, unsent.
+// Voice input: a floating panel with two tabs.
+// "Write to Claude" writes what you say into Claude's prompt, never sent by itself.
+// "Command" tells Deck itself what to do: rules first, Apple's on-device model for the rest.
 import "./voice.css";
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { describe, fromModel, learn, match, ordinal, type Action, type Lists } from "./commands";
 import { h } from "./dom";
 import { icon } from "./icons";
 import { Wave } from "./wave";
@@ -18,17 +20,29 @@ export interface VoiceHost {
   /** The panel closed: give the keyboard back to the chat. */
   closed(): void;
   changed(): void;
+  /** The chat that gets the text now; null = none is open. */
+  target(): VoiceTarget | null;
+  /** This Mac can listen. Without it, commands can still be typed. */
+  canListen(): boolean;
+  lists(): Lists;
+  run(a: Action): void;
 }
+
+export type Mode = "write" | "command";
 
 type Event =
   | { type: "ready" | "asking" | "quiet" | "installed" }
   | { type: "level" | "download"; v: number }
   | { type: "text"; final: string; partial: string }
-  | { type: "done"; text: string; reason: string }
+  | { type: "done"; text: string; guesses: string[]; reason: string }
+  | { type: "command"; action: string; value: string }
   | { type: "error"; code: string };
 
 /** starting → listening → finishing → (inserted, or edit). `stuck` = needs the user. */
-type Phase = "starting" | "asking" | "listening" | "finishing" | "edit" | "download" | "stuck";
+type Phase = "starting" | "asking" | "listening" | "finishing" | "edit" | "download" | "stuck" | "pick" | "thinking";
+
+const AI_KEY = "deck.commands.ai";
+const EXAMPLES = ["open project …", "open … chat", "new chat called …", "inbox", "dark theme", "next chat"];
 
 const PROBLEMS: Record<string, string> = {
   denied: "macOS is not letting Claude Deck Voice use the microphone. Turn it on in System Settings, then try again.",
@@ -51,6 +65,21 @@ export class VoiceInput {
   private startedMs = 0;
   private clock = 0;
 
+  private mode: Mode = "write";
+  private rows: Action[] = [];
+  private sel = 0;
+  /** What was said for the rows shown, to remember the user's choice. */
+  private said = "";
+  /** The text in the command field was typed, not heard. */
+  private typed = false;
+  /** Rows are on screen and "one", "two" or "three" may be said. */
+  private choosing = false;
+  private matchSeq = 0;
+  private noModel = false;
+
+  private tabs!: Record<Mode, HTMLButtonElement>;
+  private input!: HTMLInputElement;
+  private list!: HTMLElement;
   private status!: HTMLElement;
   private time!: HTMLElement;
   private text!: HTMLElement;
@@ -63,22 +92,57 @@ export class VoiceInput {
     return !!this.el;
   }
 
+  /** The open tab, or null. */
+  get openMode(): Mode | null {
+    return this.el ? this.mode : null;
+  }
+
   /** The keyboard is in the panel, not in the terminal. */
   get focused() {
     return !!this.el?.contains(document.activeElement);
   }
 
-  /** The shortcut and the mic button: start, or finish and insert. */
-  toggle(target: VoiceTarget) {
-    if (!this.el) this.start(target);
+  /** The shortcuts and the buttons: start, change the tab, or finish. */
+  toggle(mode: Mode) {
+    if (!this.el) this.start(mode);
+    else if (mode !== this.mode) this.switchTo(mode);
     else this.primary();
   }
 
-  private start(target: VoiceTarget) {
-    this.target = target;
+  private start(mode: Mode) {
+    this.mode = mode;
+    this.target = this.host.target();
     this.build();
-    this.listen();
+    this.begin();
     this.host.changed();
+  }
+
+  private begin() {
+    if (this.mode === "write" || this.host.canListen()) this.listen();
+    else this.offer([], "Type what you want");
+  }
+
+  /** The other tab, with the same words: nothing has to be said twice. */
+  private switchTo(mode: Mode) {
+    if (!this.el || mode === this.mode) return;
+    if (mode === "write") {
+      this.target = this.host.target();
+      if (!this.target || !this.host.canListen()) return;
+    }
+    const words = (this.mode === "write" ? (this.phase === "edit" ? this.box.value : this.heard) : this.typed ? this.input.value : this.heard).trim();
+    this.cancel();
+    this.mode = mode;
+    this.choosing = false;
+    this.rows = [];
+    this.el.dataset.mode = mode;
+    this.wave?.recolor();
+    this.host.changed();
+    if (!words) return this.begin();
+    this.heard = words;
+    if (mode === "write") return this.edit(words);
+    this.input.value = words;
+    this.typed = true;
+    void this.resolve([words], false);
   }
 
   private listen() {
@@ -86,11 +150,20 @@ export class VoiceInput {
     this.insertWhenDone = false;
     this.startedMs = 0;
     this.text.replaceChildren();
+    if (this.mode === "command") {
+      this.typed = false;
+      this.input.value = "";
+      if (!this.choosing) this.rows = [];
+      this.setPhase("starting");
+      const l = this.host.lists();
+      this.call("voice_command", { projects: l.projects.map((p) => p.name), chats: l.chats.map((c) => c.name) });
+      return;
+    }
     this.setPhase("starting");
     this.call("voice_start", { project: this.target!.project });
   }
 
-  private call(cmd: "voice_start" | "voice_install", args: Record<string, unknown>) {
+  private call(cmd: "voice_start" | "voice_command" | "voice_understand" | "voice_install", args: Record<string, unknown>) {
     // Grows across page reloads too: the backend refuses runs that were cancelled.
     const run = (this.run = Math.max(this.run + 1, Date.now()));
     const events = new Channel<Event>();
@@ -125,8 +198,15 @@ export class VoiceInput {
       case "installed":
         return this.listen();
       case "done":
+        if (this.mode === "command") return this.commandHeard(e.text.trim(), e.guesses, e.reason);
         return this.done(e.text.trim(), e.reason);
+      case "command":
+        return this.modelSaid(fromModel(e.action, e.value, this.host.lists()));
       case "error":
+        if (this.phase === "thinking") {
+          if (e.code === "no_model") this.noModel = true;
+          return this.modelSaid([]);
+        }
         if (e.code === "needs_download") return this.setPhase("download");
         return this.problem(PROBLEMS[e.code] ?? FAILED, e.code);
     }
@@ -144,6 +224,10 @@ export class VoiceInput {
   /** Show the words: settled ones solid, the ones still being heard dimmed. */
   private show(final: string, partial: string) {
     this.heard = (final + partial).trim();
+    if (this.mode === "command") {
+      if (!this.typed && !this.choosing) this.input.value = this.heard;
+      return;
+    }
     if (this.phase === "listening") this.status.textContent = "Listening";
     const words = (final + partial).split(/\s+/).filter(Boolean);
     const solid = final.split(/\s+/).filter(Boolean).length;
@@ -165,8 +249,136 @@ export class VoiceInput {
     this.box.setSelectionRange(text.length, text.length);
   }
 
+  // ------------------------------------------------------------ commands
+  private commandHeard(text: string, guesses: string[], reason: string) {
+    this.heard = text;
+    const texts = guesses.length ? guesses : text ? [text] : [];
+    if (this.choosing) {
+      this.choosing = false;
+      const n = ordinal(texts);
+      if (n === "cancel") return this.close();
+      if (typeof n === "number" && this.rows[n]) return this.choose(this.rows[n]);
+      // Silence, or something unclear: the list stays, to click.
+      if (!texts.length || n !== null) return this.offer(this.rows, "Which one?");
+    }
+    if (!texts.length) return this.offer([], reason === "silence" ? "I didn't hear anything. Say it again or type it." : "Say it again or type it");
+    this.input.value = texts[0];
+    void this.resolve(texts, true);
+  }
+
+  /** Find the command. Spoken and clear: do it. Otherwise show it and wait. */
+  private async resolve(texts: string[], spoken: boolean) {
+    const seq = ++this.matchSeq;
+    const o = await match(texts, this.host.lists()).catch(() => null);
+    if (seq !== this.matchSeq || !this.el || this.mode !== "command") return;
+    this.said = texts[0];
+    if (!o) return this.offer([], "Something went wrong. Please try again.");
+    switch (o.kind) {
+      case "do":
+        this.said = ""; // clear already: nothing to remember
+        if (spoken) return this.execute(o.action);
+        return this.offer([o.action], "Press Enter");
+      case "choose":
+        this.said = o.heard;
+        this.offer(o.actions, o.actions.length > 1 ? "Which one?" : "Did you mean this?");
+        if (spoken && this.host.canListen()) {
+          this.choosing = true;
+          this.listen();
+        }
+        return;
+      case "refused":
+        return this.offer([], `Deck never does “${o.word}” by command. Please do that with a click.`);
+      case "unknown":
+        if (spoken) return this.think(texts[0]);
+        return this.offer([], !texts[0].trim() ? "Type what you want" : this.aiOn() ? "Press Enter to look further" : "No command found");
+    }
+  }
+
+  private aiOn() {
+    return !this.noModel && this.host.canListen() && localStorage.getItem(AI_KEY) !== "off";
+  }
+
+  /** The rules found nothing: ask Apple's on-device model. It only suggests. */
+  private think(text: string) {
+    if (!this.aiOn()) return this.modelSaid([]);
+    this.rows = [];
+    this.setPhase("thinking");
+    const l = this.host.lists();
+    this.call("voice_understand", { text, projects: l.projects.map((p) => p.name), chats: l.chats.map((c) => c.name) });
+  }
+
+  private modelSaid(found: Action[]) {
+    if (found.length) return this.offer(found, "Did you mean this? Press Enter");
+    this.offer([], this.host.target() ? "That isn't a command I know. Is it for Claude? Use the other tab." : "That isn't a command I know. Try one of these:");
+  }
+
+  private offer(rows: Action[], status: string) {
+    this.rows = rows;
+    this.sel = 0;
+    this.setPhase("pick");
+    this.status.textContent = status;
+  }
+
+  private choose(a: Action) {
+    learn(this.said, a);
+    this.execute(a);
+  }
+
+  /** Show for a moment what was understood, then do it. */
+  private execute(a: Action) {
+    this.cancel();
+    this.matchSeq++;
+    this.rows = [a];
+    this.sel = 0;
+    this.setPhase("finishing");
+    this.status.textContent = "OK";
+    this.el?.classList.add("did");
+    const el = this.el;
+    window.setTimeout(() => {
+      if (this.el !== el) return;
+      this.close();
+      this.host.run(a);
+    }, 420);
+  }
+
+  private onType() {
+    if (!this.typed) {
+      this.typed = true;
+      this.choosing = false;
+      this.cancel();
+    }
+    void this.resolve([this.input.value], false);
+  }
+
+  private drawRows() {
+    const lists = this.host.lists();
+    const rows = this.rows.map((a, i) => {
+      const d = describe(a, lists);
+      const r = h("button", `vo-row${i === this.sel ? " sel" : ""}`);
+      r.type = "button";
+      r.appendChild(icon(d.icon, 16));
+      r.appendChild(h("span", "vo-row-name", d.title));
+      r.appendChild(h("span", "vo-row-sub", d.sub));
+      if (this.rows.length > 1) r.appendChild(h("kbd", "vo-num", String(i + 1)));
+      r.onclick = () => this.choose(a);
+      return r;
+    });
+    if (!rows.length && this.phase !== "finishing" && this.phase !== "thinking" && !this.heard && !this.input.value) {
+      const ex = h("div", "vo-examples");
+      for (const e of EXAMPLES) ex.appendChild(h("span", "", e));
+      this.list.replaceChildren(ex);
+    } else this.list.replaceChildren(...rows);
+  }
+
+  private move(d: number) {
+    if (!this.rows.length) return;
+    this.sel = (this.sel + d + this.rows.length) % this.rows.length;
+    this.drawRows();
+  }
+
   /** Enter, the shortcut or the main button. */
   private primary() {
+    if (this.mode === "command" && this.choosing && this.rows[this.sel]) return this.choose(this.rows[this.sel]);
     switch (this.phase) {
       case "starting":
       case "listening":
@@ -179,6 +391,12 @@ export class VoiceInput {
         return this.call("voice_install", {});
       case "stuck":
         return this.listen();
+      case "pick": {
+        const a = this.rows[this.sel];
+        if (a) return this.choose(a);
+        if (this.typed && this.input.value.trim()) return this.think(this.input.value.trim());
+        if (this.host.canListen()) return this.listen();
+      }
     }
   }
 
@@ -191,7 +409,8 @@ export class VoiceInput {
     window.setTimeout(() => {
       if (run !== this.run || this.phase !== "finishing") return;
       this.cancel();
-      this.done(this.heard, "stop");
+      if (this.mode === "command") this.commandHeard(this.heard, [], "stop");
+      else this.done(this.heard, "stop");
     }, 6000);
   }
 
@@ -230,6 +449,8 @@ export class VoiceInput {
     this.el = null;
     this.target = null;
     this.heard = "";
+    this.choosing = false;
+    this.rows = [];
     el.classList.add("out");
     el.inert = true;
     window.setTimeout(() => el.remove(), 220);
@@ -239,7 +460,7 @@ export class VoiceInput {
 
   /** The chat was closed: there is nowhere to put the text. */
   chatClosed(id: string) {
-    if (this.target?.id === id) this.close();
+    if (this.mode === "write" && this.target?.id === id) this.close();
   }
 
   // ------------------------------------------------------------ view
@@ -250,8 +471,20 @@ export class VoiceInput {
     el.tabIndex = -1;
     const canvas = el.appendChild(h("canvas", "vo-wave"));
     canvas.setAttribute("aria-hidden", "true");
+    el.dataset.mode = this.mode;
+    const bar = h("div", "vo-tabs");
+    bar.setAttribute("role", "tablist");
+    const tab = (m: Mode, ico: string, label: string, key: string) => {
+      const b = bar.appendChild(h("button", "vo-tab"));
+      b.setAttribute("role", "tab");
+      b.append(icon(ico, 14), h("span", "", label), h("kbd", "vo-key", key));
+      b.onclick = () => this.switchTo(m);
+      return b;
+    };
+    this.tabs = { write: tab("write", "mic", "Write to Claude", "⌘⇧D"), command: tab("command", "command", "Command", "⌘⇧Space") };
+    el.prepend(bar);
     const head = el.appendChild(h("div", "vo-head"));
-    head.appendChild(h("span", "vo-dot")).appendChild(icon("mic", 15));
+    head.appendChild(h("span", "vo-dot")).append(icon("mic", 15));
     this.status = head.appendChild(h("span", "vo-status"));
     this.status.setAttribute("role", "status");
     this.time = head.appendChild(h("span", "vo-time"));
@@ -259,11 +492,20 @@ export class VoiceInput {
     this.box = el.appendChild(h("textarea", "vo-box"));
     this.box.setAttribute("aria-label", "What you said");
     this.box.maxLength = 20000;
+    this.input = el.appendChild(h("input", "vo-input"));
+    this.input.placeholder = "Say or type a command";
+    this.input.setAttribute("aria-label", "Command");
+    this.input.spellcheck = false;
+    this.input.maxLength = 300;
+    this.input.oninput = () => this.onType();
+    this.list = el.appendChild(h("div", "vo-list"));
     this.foot = el.appendChild(h("div", "vo-foot"));
     el.onkeydown = (e) => {
       if (e.isComposing) return;
       if (e.key === "Escape") this.close();
       else if (e.key === "Enter" && !e.shiftKey && !(e.target instanceof HTMLButtonElement)) this.primary();
+      else if (this.mode === "command" && (e.key === "ArrowDown" || e.key === "ArrowUp")) this.move(e.key === "ArrowDown" ? 1 : -1);
+      else if (this.mode === "command" && !this.typed && /^[1-3]$/.test(e.key) && this.rows[+e.key - 1]) this.choose(this.rows[+e.key - 1]);
       else return;
       e.preventDefault();
       e.stopPropagation();
@@ -288,17 +530,26 @@ export class VoiceInput {
     if (!el) return;
     el.dataset.phase = p;
     el.classList.remove("warn");
-    this.wave?.mode(p === "listening" ? "live" : p === "edit" || p === "stuck" || p === "download" ? "rest" : "busy");
+    const cmd = this.mode === "command";
+    this.tabs.write.disabled = cmd && (!this.host.canListen() || !this.host.target());
+    this.tabs.write.title = this.tabs.write.disabled ? "Open a running chat first" : "";
+    for (const m of ["write", "command"] as const) this.tabs[m].setAttribute("aria-selected", String(m === this.mode));
+    this.wave?.mode(p === "listening" ? "live" : p === "edit" || p === "stuck" || p === "download" || p === "pick" ? "rest" : "busy");
     this.status.textContent = {
       starting: "Getting ready…",
       asking: "Click Allow in the macOS window to use the microphone",
-      listening: "Listening",
+      listening: this.choosing ? ["Did you mean this? Say yes or no", "Which one? Say one or two"][this.rows.length - 1] ?? "Which one? Say one, two or three" : "Listening",
       finishing: "Finishing…",
       edit: "Check the text, then insert it",
       download: PROBLEMS.needs_download,
       stuck: "",
+      pick: "",
+      thinking: "Thinking…",
     }[p];
-    this.text.hidden = p === "edit" || p === "download" || p === "stuck";
+    const ask = cmd && p !== "download" && p !== "stuck";
+    this.input.hidden = this.list.hidden = !ask;
+    if (ask) this.drawRows();
+    this.text.hidden = cmd || p === "edit" || p === "download" || p === "stuck";
     this.box.hidden = p !== "edit";
     this.tick();
     const b = (label: string, fn: () => void, key = "", main = false) => {
@@ -307,16 +558,34 @@ export class VoiceInput {
       x.onclick = fn;
       return x;
     };
-    const row: HTMLElement[] = [h("span", "vo-to", this.target ? `To: ${this.target.name}` : "")];
+    const row: HTMLElement[] = [cmd ? this.aiSwitch() : h("span", "vo-to", this.target ? `To: ${this.target.name}` : "")];
     row.push(b(p === "stuck" ? "Close" : "Cancel", () => this.close(), "esc"));
-    if (p === "listening") row.push(b("Stop and edit", () => this.finish(false)));
-    if (p === "starting" || p === "listening" || p === "edit") row.push(b("Insert", () => this.primary(), "⏎", true));
+    if (p === "listening" && !cmd) row.push(b("Stop and edit", () => this.finish(false)));
+    if (cmd && p === "pick" && this.host.canListen()) row.push(b("Speak again", () => this.listen(), "", !this.rows.length && !this.typed));
+    if (cmd && p === "listening" && !this.choosing) row.push(b("Done", () => this.primary(), "⏎", true));
+    if (!cmd && (p === "starting" || p === "listening" || p === "edit")) row.push(b("Insert", () => this.primary(), "⏎", true));
     if (p === "download") row.push(b("Download", () => this.primary(), "⏎", true));
     if (p === "stuck") {
       if (code === "denied") row.push(b("Open Settings", () => void invoke("open_privacy_settings", { page: "microphone" })));
       if (code !== "unsupported") row.push(b("Try again", () => this.primary(), "⏎", true));
     }
     this.foot.replaceChildren(...row);
-    if (p !== "edit") el.focus({ preventScroll: true });
+    if (ask) this.input.focus({ preventScroll: true });
+    else if (p !== "edit") el.focus({ preventScroll: true });
+  }
+
+  private aiSwitch(): HTMLElement {
+    const l = h("label", "vo-to vo-ai");
+    if (!this.host.canListen() || this.noModel) return l;
+    l.title = "When the rules find nothing, Apple's on-device model suggests a command. Offline; it never does anything by itself.";
+    const c = l.appendChild(h("input"));
+    c.type = "checkbox";
+    c.checked = localStorage.getItem(AI_KEY) !== "off";
+    c.onchange = () => {
+      localStorage.setItem(AI_KEY, c.checked ? "on" : "off");
+      this.input.focus({ preventScroll: true });
+    };
+    l.append("AI suggestions");
+    return l;
   }
 }

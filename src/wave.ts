@@ -8,7 +8,7 @@ const RIBBONS: [string, number, number, number, number][] = [
   ["--chart-gpu", 1.3, 1.1, 0.75, 0],
   ["--chart-net", 1.7, -1.5, 0.6, 2.1],
   ["--chart-cpu", 2.2, 1.9, 0.5, 4.2],
-  ["--accent", 1.5, 2.4, 1, 1.2],
+  ["--vo", 1.5, 2.4, 1, 1.2],
 ];
 
 export class Wave {
@@ -18,14 +18,19 @@ export class Wave {
   private m: Mode = "busy";
   private t = 0;
   private last = 0;
-  private colors: string[];
+  private colors: string[] = [];
   private still = matchMedia("(prefers-reduced-motion: reduce)").matches;
 
   constructor(private c: HTMLCanvasElement) {
-    const css = getComputedStyle(c);
-    this.colors = RIBBONS.map(([v]) => css.getPropertyValue(v).trim() || css.color);
+    this.recolor();
     this.frame = this.frame.bind(this);
     this.raf = requestAnimationFrame(this.frame);
+  }
+
+  /** The panel changed its color. */
+  recolor() {
+    const css = getComputedStyle(this.c);
+    this.colors = RIBBONS.map(([v]) => css.getPropertyValue(v).trim() || css.color);
   }
 
   level(v: number) {

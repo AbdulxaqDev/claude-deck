@@ -24,7 +24,7 @@ export interface ShortcutGroup {
 /** "CmdOrCtrl+Shift+[" → ["⌘", "⇧", "["] */
 export function accelKeys(accel: string): string[] {
   const names: Record<string, string> = { CmdOrCtrl: "⌘", Cmd: "⌘", Shift: "⇧", Alt: "⌥", Option: "⌥", Ctrl: "⌃", Control: "⌃" };
-  return accel.split("+").map((p) => names[p] ?? p.toUpperCase());
+  return accel.split("+").map((p) => names[p] ?? (p === "Space" ? p : p.toUpperCase()));
 }
 
 const app = (id: string, accel: string, label: string, hint?: string): Shortcut => ({ keys: [accelKeys(accel)], label, hint, menu: { id, accel } });
@@ -43,6 +43,7 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
       app("next_attention", "CmdOrCtrl+J", "Next chat that needs you", "Permission, question or finished"),
       app("find_chat", "CmdOrCtrl+K", "Find a chat", "Type, then Enter. ↑ ↓ to choose"),
       app("focus_terminal", "CmdOrCtrl+L", "Type in the chat", "Puts the cursor back in the terminal"),
+      app("command", "CmdOrCtrl+Shift+Space", "Tell Deck what to do", "Say or type “open project …”, “inbox”, “dark theme” …"),
       app("open_project", "CmdOrCtrl+O", "Open project"),
     ],
   },

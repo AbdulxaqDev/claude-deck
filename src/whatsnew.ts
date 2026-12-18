@@ -34,6 +34,17 @@ const VERSIONS: Version[] = [
           "“Stop and edit” lets you change the text first. Esc cancels.",
         ],
       },
+      {
+        id: "commands",
+        title: "Tell Deck what to do",
+        what: "Say or type a command for Deck itself. It finds your projects and chats by name, even when a name is hard to hear, and remembers what you choose. Offline.",
+        steps: [
+          "Press ⌘⇧Space (or the >_ button at the top right).",
+          "Say “open project” and the name of a project. Or “inbox”, “dark theme”, “new chat called test”.",
+          "If Deck isn't sure, say “one”, “two” or “three”, or click.",
+          "Try something free, like “is my Mac getting hot?”. Apple's on-device AI suggests a command, and you press Enter.",
+        ],
+      },
     ],
   },
   {

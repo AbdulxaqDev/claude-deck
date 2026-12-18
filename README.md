@@ -74,6 +74,10 @@ Claude Deck is built around that:
   your message. It never sends by itself. Offline, with Apple's on-device engine; your voice
   is never saved. Code words and your project's names are written correctly. English, macOS
   26 or newer.
+- **Tell Deck what to do (⌘⇧Space)**: say or type "open project bookshop", "open the checkout
+  chat", "new chat called login page", "inbox" or "dark theme". Plain rules and name matching
+  do the work, offline and at once. If they find nothing, Apple's on-device model may suggest
+  a command, and you confirm it. A command can only open things or start an empty chat.
 - **Approve from Deck**: when Claude asks for permission (run a command, edit a file, fetch
   a URL), Deck shows the request with **Allow**, **Always allow** (Claude Code's own
   suggested rule), **Deny** (with an optional "do this instead" message) or **Answer in
@@ -228,6 +232,7 @@ Shortcuts** (⌘/) shows the full list, including Claude Code's own keys.
 | ⌘C / ⌘V | Copy selection / paste |
 | ⌘A | Select all terminal text |
 | ⌘⇧D | Voice input: start, then insert the text |
+| ⌘⇧Space | Tell Deck what to do, by voice or by typing |
 | ⇧Enter or ⌥Enter | Newline in the Claude prompt |
 | ⌘← / ⌘→, ⌥← / ⌥→ | Line start/end, word left/right |
 | ⌘-click | Open link |
