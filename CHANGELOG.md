@@ -21,6 +21,10 @@ All notable changes to this project are documented here. The format follows
   Disk Access would give to the commands in your chats.
 - A named pipe placed among Claude's files can no longer freeze the Running panel.
 
+### Fixed
+- Claude Code's native installer runs under its version number (like "2.1.352"). Deck didn't
+  recognize it, so replies from the Inbox and Up next were refused.
+
 ## [0.7.1] - 2026-12-18
 
 ### Fixed

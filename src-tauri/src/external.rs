@@ -54,6 +54,14 @@ pub struct Attributed {
     pub exact: bool,
 }
 
+/// Cheap first check by process name; `is_claude_process` decides by arguments.
+/// The native installer names its program after the version ("2.1.352").
+pub fn maybe_claude(name: &str) -> bool {
+    name.starts_with("claude")
+        || matches!(name, "node" | "bun")
+        || (name.starts_with(|c: char| c.is_ascii_digit()) && name.contains('.'))
+}
+
 pub fn is_claude_process(p: &ProcInfo) -> bool {
     const NAMES: [&str; 2] = ["claude", "claude.exe"];
     let base = |s: &str| {
@@ -355,10 +363,7 @@ mod sys {
     pub fn claude_processes() -> Vec<ProcInfo> {
         pid_list()
             .into_iter()
-            .filter(|pid| {
-                let n = name(*pid);
-                n.starts_with("claude") || n == "node" || n == "bun"
-            })
+            .filter(|pid| super::maybe_claude(&name(*pid)))
             .filter_map(proc_info) // also enforces same uid before reading argv/env
             .filter(super::is_claude_process)
             .collect()
@@ -418,6 +423,33 @@ pub fn terminate(pid: i32, timeout: std::time::Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn knows_the_names_claude_runs_under() {
+        for n in [
+            "claude",
+            "claude.exe",
+            "node",
+            "bun",
+            "2.1.352",
+            "2.2.0-beta.1",
+        ] {
+            assert!(maybe_claude(n), "{n}");
+        }
+        for n in ["zsh", "7zz", "", "Finder", "vim"] {
+            assert!(!maybe_claude(n), "{n}");
+        }
+    }
+
+    /// With a chat open on this Mac: cargo test finds_running -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn finds_running_claude() {
+        let all = claude_processes();
+        let names: Vec<&str> = all.iter().map(|p| p.name.as_str()).collect();
+        println!("{names:?}");
+        assert!(!all.is_empty());
+    }
 
     fn proc(pid: i32, args: &[&str], start: u64, term: &str) -> ProcInfo {
         ProcInfo {

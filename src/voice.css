@@ -14,7 +14,10 @@
 .voice[data-phase="listening"] .vo-dot::after { content: ""; position: absolute; inset: 0; border-radius: 50%; border: 1.5px solid var(--accent); animation: vo-ring 1.8s ease-out infinite; }
 @keyframes vo-ring { from { opacity: .8; } to { opacity: 0; transform: scale(1.9); } }
 .vo-status { flex: 1; min-width: 0; }
-.voice.warn .vo-status, .voice[data-phase="stuck"] .vo-status { color: var(--fg); }
+.voice[data-phase="stuck"] .vo-status { color: var(--fg); }
+.voice.warn { border-color: var(--danger); animation: vo-shake .32s ease-in-out; }
+.voice.warn .vo-status { color: var(--danger-text); font-weight: 600; }
+@keyframes vo-shake { 25% { transform: translateX(-6px); } 50% { transform: translateX(5px); } 75% { transform: translateX(-3px); } }
 .vo-time { flex: none; font-variant-numeric: tabular-nums; color: var(--fg-faint); }
 
 .vo-text { min-height: 24px; max-height: 168px; overflow-y: auto; font-size: var(--fs-lg); line-height: 1.5; color: var(--fg-strong); overflow-wrap: anywhere; }
@@ -35,6 +38,6 @@
 #title-voice.on { color: var(--accent); border-color: var(--accent); }
 
 @media (prefers-reduced-motion: reduce) {
-  .voice, .voice.out, .vo-word, .voice .vo-dot::after { animation: none; }
+  .voice, .voice.out, .voice.warn, .vo-word, .voice .vo-dot::after { animation: none; }
   .voice.out { opacity: 0; }
 }

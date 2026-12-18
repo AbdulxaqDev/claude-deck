@@ -204,7 +204,8 @@ export class VoiceInput {
     if (!problem) return this.close();
     // Keep the words: the user can try again in a moment.
     this.edit(text);
-    this.status.textContent = problem;
+    this.status.textContent = `Not inserted: ${problem}`;
+    void this.el.offsetWidth; // restart the animation on every try
     this.el.classList.add("warn");
   }
 
