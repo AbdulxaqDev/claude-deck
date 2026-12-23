@@ -360,7 +360,7 @@ kbd.key.wide { padding: 0 var(--sp-2); }
 .live-banner .grow { flex: 1; }
 .live-banner .btn { padding: var(--sp-1) var(--sp-3); }
 .live-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: var(--sp-4) var(--sp-6) 40px; outline: none; user-select: text; -webkit-user-select: text; cursor: auto; }
-.live-list { max-width: 980px; font-size: var(--fs); line-height: 1.5; }
+.live-list { max-width: 1200px; margin: 0 auto; font-size: var(--fs); line-height: 1.5; }
 .live-list > * { margin: 0 0 var(--sp-3); }
 .live-user { display: flex; gap: var(--sp-2); background: var(--bg-elev); border: 1px solid var(--border); border-radius: var(--radius); padding: var(--sp-2) var(--sp-3); }
 .live-prompt { color: var(--accent); font-weight: 700; }
