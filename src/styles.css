@@ -640,7 +640,7 @@ button.icon:hover { background: var(--bg-hover); color: var(--fg); }
 .inbox-proj { background: var(--bg-sidebar); border: 1px solid var(--border); border-radius: var(--radius-lg); margin-bottom: var(--sp-2); overflow: hidden; }
 .inbox-proj > summary { display: flex; align-items: baseline; gap: var(--sp-3); padding: var(--sp-2) var(--sp-3); cursor: pointer; list-style: none; }
 .inbox-proj > summary::-webkit-details-marker { display: none; }
-.inbox-proj > summary::before { content: "▸"; font-size: 9px; color: var(--fg-faint); transition: transform .15s; }
+.inbox-proj > summary::before { content: "▸"; font-size: 12px; width: 10px; color: var(--fg-faint); transition: transform .15s; }
 .inbox-proj[open] > summary::before { transform: rotate(90deg); }
 .inbox-proj-name { font-weight: 600; color: var(--fg); }
 .inbox-proj-count { color: var(--fg-dim); font-size: var(--fs-sm); }
@@ -708,3 +708,8 @@ button.icon:hover { background: var(--bg-hover); color: var(--fg); }
 /* The chat name gives way before the project tabs do. */
 #title-chat { flex: 0 10 auto; }
 #title-tabs { flex: 0 1 auto; }
+/* Inbox rows stay one line: labels and times never wrap, the description gives way. */
+.inbox-proj .desk-slim > .tag, .inbox-proj .desk-slim > .desk-time { flex: none; white-space: nowrap; }
+.inbox-proj .desk-slim > .tag { font-size: 10px; line-height: 14px; padding: 0 5px; border-radius: 3px; background: var(--tag-bg); color: var(--tag-fg); border: 1px solid var(--tag-border); }
+.inbox-proj .desk-slim > .desk-step { flex: 1 1 0; min-width: 0; }
+.inbox-proj .desk-slim > .grow { display: none; }
