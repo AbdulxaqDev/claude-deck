@@ -4,6 +4,34 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.9.0] - 2026-12-23
+
+### Added
+- **Sidebar grouped by state**: Needs you, Working, Ready; Ended and History folded at the
+  bottom (remembered). ⌘1–9 follow this order. The list keeps its scroll position.
+- **Search across projects** (⌘K): open chats and saved sessions of every recent project.
+- **New Inbox**: what needs you first (longest waiting first), then one block per project,
+  ended chats folded, and its own search.
+- **Usage limits** as two thin lines at the top (weekly, 5-hour), and the chat's **model and
+  effort** in the title bar. Read from Claude Code's status line in Deck's chats; your own
+  status line still runs and looks the same.
+- **Project tabs** in the title bar, with needs-you counts and a working sign.
+- **Updates wait for working chats**, and chats that were running start again afterwards.
+- Working chats and agents show Claude Code's spinner glyphs; soft page and chat transitions
+  (off with Reduce motion).
+
+### Changed
+- The bar above a chat shows only live shells and agents (failures stay 90 s). Finished ones
+  are behind the ✓ button in the title bar.
+- Collision warnings are grouped by shared files instead of one per pair of chats.
+- Better contrast for finished items, shortcut hints and selected rows in all themes.
+
+### Security
+- Deck never runs a `claude` program from the project folder (relative or empty PATH
+  entries), and the hook helper uses only system tools.
+- Deck refuses to allow a permission request that it couldn't show in full, also in its core.
+- Claude Code's own child-session variables are not passed to Deck's chats.
+
 ## [0.8.0] - 2026-12-18
 
 ### Added

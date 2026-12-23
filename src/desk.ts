@@ -462,7 +462,7 @@ export class Desk {
     const date = new Date().toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" });
     if (err) inner.appendChild(h("p", "error", err));
     if (!list) {
-      inner.appendChild(h("p", "desk-clear", "Reading today's conversations…"));
+      inner.appendChild(h("p", "desk-clear loading-text", "Reading today's conversations…"));
       return;
     }
     const sessions = list.reduce((n, p) => n + p.sessions.length, 0);

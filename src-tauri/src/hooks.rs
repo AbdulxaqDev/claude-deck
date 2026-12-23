@@ -57,6 +57,40 @@ fn command_for(state: &str) -> String {
     format!("\"$HOME/.claude-deck/bin/claude-deck-hook\" {state}")
 }
 
+/// `--settings` for a Deck chat: Deck's status line reports the model, effort
+/// and usage limits to Deck, then runs the user's own status line command (from
+/// ~/.claude/settings.json), so the terminal looks the same. Returns the JSON and
+/// the user's command. None when the helper isn't installed (no hooks).
+pub fn statusline_settings(home: &Path) -> Option<(String, Option<String>)> {
+    let p = script_path(home);
+    if std::fs::read_to_string(&p).ok().as_deref() != Some(HOOK_SCRIPT) {
+        return None;
+    }
+    let user = load(home)
+        .ok()
+        .and_then(|l| l.value.get("statusLine").cloned());
+    let mut line = serde_json::Map::new();
+    line.insert("type".into(), "command".into());
+    line.insert("command".into(), command_for("statusline").into());
+    let mut user_cmd = None;
+    if let Some(u) = user.as_ref().and_then(Value::as_object) {
+        if u.get("type").and_then(Value::as_str) == Some("command") {
+            user_cmd = u
+                .get("command")
+                .and_then(Value::as_str)
+                .filter(|c| !c.trim().is_empty())
+                .map(str::to_string);
+        }
+        for k in ["padding", "refreshInterval"] {
+            if let Some(v) = u.get(k).filter(|v| v.is_number()) {
+                line.insert(k.into(), v.clone());
+            }
+        }
+    }
+    let json = serde_json::json!({ "statusLine": line }).to_string();
+    Some((json, user_cmd))
+}
+
 /// Exactly the commands this app writes (disable removes only these).
 fn is_our_command(cmd: &str) -> bool {
     EVENTS.iter().any(|(_, _, st)| cmd == command_for(st))

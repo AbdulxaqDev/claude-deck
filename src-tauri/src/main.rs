@@ -254,6 +254,95 @@ struct ChatStateEvent {
 
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
+struct ChatUsageEvent {
+    chat_id: String,
+    usage: state_sock::Usage,
+}
+
+/// The usage limits Claude Code last saw, from its own cache in ~/.claude.json
+/// (undocumented; only a fallback until a chat's status line reports). Only the
+/// numbers are read and returned.
+#[tauri::command]
+async fn usage_cached(st: State<'_, AppState>) -> Result<state_sock::Usage, String> {
+    let path = st.home.join(".claude.json");
+    tauri::async_runtime::spawn_blocking(move || {
+        let f = fsutil::open_file(&path).map_err(|e| e.to_string())?;
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut std::io::Read::take(f, 32 << 20), &mut text)
+            .map_err(|e| e.to_string())?;
+        let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        let u = v
+            .get("cachedUsageUtilization")
+            .and_then(|c| c.get("utilization"));
+        let limit = |key: &str| {
+            let w = u?.get(key)?;
+            let used = w
+                .get("utilization_precise")
+                .or_else(|| w.get("utilization"))?
+                .as_f64()?;
+            let resets_at = w
+                .get("resets_at")
+                .and_then(|r| r.as_str())
+                .and_then(chrono_secs)
+                .unwrap_or(0);
+            (used.is_finite() && (0.0..=100.0).contains(&used))
+                .then_some(state_sock::Limit { used, resets_at })
+        };
+        Ok(state_sock::Usage {
+            five_hour: limit("five_hour"),
+            seven_day: limit("seven_day"),
+            effort: None,
+            model: None,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// "2026-12-30T14:00:00+00:00" (or with Z, fractions) → Unix seconds.
+fn chrono_secs(s: &str) -> Option<u64> {
+    let b = s.as_bytes();
+    if b.len() < 19 || b[4] != b'-' || b[10] != b'T' {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
+    let (y, mo, d, h, mi, se) = (
+        n(0..4)?,
+        n(5..7)?,
+        n(8..10)?,
+        n(11..13)?,
+        n(14..16)?,
+        n(17..19)?,
+    );
+    // Offset: Z or ±HH:MM after optional fractions.
+    let rest = &s[19..];
+    let rest = rest.trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
+    let off = match rest.as_bytes().first() {
+        None | Some(b'Z') => 0,
+        Some(sign @ (b'+' | b'-')) => {
+            let hh = rest.get(1..3)?.parse::<i64>().ok()?;
+            let mm = rest.get(4..6)?.parse::<i64>().ok()?;
+            let o = hh * 3600 + mm * 60;
+            if *sign == b'+' {
+                o
+            } else {
+                -o
+            }
+        }
+        _ => return None,
+    };
+    // Days from civil (Howard Hinnant).
+    let y2 = if mo <= 2 { y - 1 } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let doy = (153 * (mo + if mo > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    u64::try_from(days * 86400 + h * 3600 + mi * 60 + se - off).ok()
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
 struct PtyExitEvent {
     chat_id: String,
     code: Option<u32>,
@@ -449,10 +538,18 @@ fn pty_spawn(
     on_data: Channel<InvokeResponseBody>,
 ) -> Result<(), String> {
     validate::require_chat_id(&chat_id)?;
-    let args = launch.claude_args()?;
+    let mut args = launch.claude_args()?;
     let cwd = allowed_project(&st, &cwd)?;
     let mut env = vec![("CLAUDE_DECK_CHAT".to_string(), chat_id.clone())];
     if st.sock_ok {
+        // Model, effort and usage limits through Claude Code's status line.
+        if let Some((json, user_cmd)) = hooks::statusline_settings(&st.home) {
+            args.push("--settings".into());
+            args.push(json);
+            if let Some(c) = user_cmd {
+                env.push(("CLAUDE_DECK_USER_STATUSLINE".into(), c));
+            }
+        }
         env.push((
             "CLAUDE_DECK_SOCK".into(),
             st.sock_path.display().to_string(),
@@ -911,9 +1008,16 @@ fn main() {
             let sock_path = state_sock::socket_path(&home);
             let emit_handle = handle.clone();
             let sock_result = fsutil::ensure_private_dir(&hooks::deck_dir(&home)).and_then(|()| {
-                state_sock::start(&sock_path, move |chat_id, state| {
-                    let _ = emit_handle.emit("chat-state", ChatStateEvent { chat_id, state });
-                })
+                let usage_handle = emit_handle.clone();
+                state_sock::start_with(
+                    &sock_path,
+                    move |chat_id, state| {
+                        let _ = emit_handle.emit("chat-state", ChatStateEvent { chat_id, state });
+                    },
+                    move |chat_id, usage| {
+                        let _ = usage_handle.emit("chat-usage", ChatUsageEvent { chat_id, usage });
+                    },
+                )
             });
             let sock_error = sock_result.err().map(|e| e.to_string());
             if let Some(e) = &sock_error {
@@ -970,6 +1074,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             app_info,
             check_claude,
+            usage_cached,
             folder_blocked,
             open_privacy_settings,
             projects_list,
@@ -1035,4 +1140,21 @@ fn main() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod usage_tests {
+    #[test]
+    fn reads_iso_times() {
+        assert_eq!(super::chrono_secs("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            super::chrono_secs("2026-12-30T14:00:00+00:00"),
+            Some(1798639200)
+        );
+        assert_eq!(
+            super::chrono_secs("2026-12-30T16:00:00.123+02:00"),
+            Some(1798639200)
+        );
+        assert_eq!(super::chrono_secs("nonsense"), None);
+    }
 }

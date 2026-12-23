@@ -21,6 +21,54 @@ interface Version {
 
 const VERSIONS: Version[] = [
   {
+    version: "0.9.0",
+    features: [
+      {
+        id: "groups",
+        title: "Chats grouped by what they need",
+        what: "The sidebar shows Needs you, Working and Ready first. Ended chats and History are folded at the bottom, and the list no longer jumps to the top.",
+        steps: ["Look at the sidebar: chats that need you are at the top.", "Click ENDED or HISTORY to open or fold them. Deck remembers it."],
+      },
+      {
+        id: "search-all",
+        title: "Search every project",
+        what: "One search finds open chats and saved sessions in all your recent projects. On this Mac only.",
+        steps: ["Press ⌘K (or click the search field in the sidebar).", "Type part of a chat or project name.", "Use ↑ ↓ and Enter to open it. Deck switches project for you."],
+      },
+      {
+        id: "inbox-2",
+        title: "A calmer Inbox",
+        what: "What needs you comes first, the longest waiting at the top. Then one block per project with its chats. Ended chats are folded. The Inbox has its own search.",
+        steps: ["Press ⌘I.", "Click a project's name to fold it.", "Type in the search field to filter."],
+        show: "inbox",
+      },
+      {
+        id: "limits",
+        title: "Usage limits and model, always visible",
+        what: "Two thin lines at the very top show your weekly limit (top) and your 5-hour limit (below): green, amber at 70%, red at 90%. The title bar shows the chat's model and effort.",
+        steps: ["Send a message in any chat, then point at the lines at the very top for the numbers.", "Look at the title bar: for example “Opus 5.5 · high”.", "This needs live status on (Setup), and limits only exist on Pro, Max and Team plans."],
+      },
+      {
+        id: "project-tabs",
+        title: "Project tabs",
+        what: "With chats in more than one project, each project gets a tab in the title bar, with a red count when something there needs you and the working sign when Claude is busy.",
+        steps: ["Open chats in two projects.", "Click a tab to switch project."],
+      },
+      {
+        id: "update-quietly",
+        title: "Updates wait for your chats",
+        what: "When chats are working, Deck can update as soon as they finish. Afterwards it starts every chat that was running again, where it left off.",
+        steps: ["Next time an update comes, click “Restart to update”.", "Choose “Update when they finish”."],
+      },
+      {
+        id: "motion",
+        title: "Smoother and clearer",
+        what: "Working chats and agents show Claude Code's own animated sign. Pages slide in softly. Finished shells and agents leave the bar above the chat; the ✓ button at the top right shows them. Collision warnings are grouped. Everything stays still if macOS's Reduce motion is on.",
+        steps: ["Start a task in a chat and watch its sign in the sidebar.", "Click ✓ at the top right to see finished shells and agents."],
+      },
+    ],
+  },
+  {
     version: "0.8.0",
     features: [
       {

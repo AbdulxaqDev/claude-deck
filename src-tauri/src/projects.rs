@@ -34,6 +34,8 @@ pub struct OpenChat {
     pub queue: Vec<String>,
     /// Only continue the queue when the proof check passes.
     pub gate: bool,
+    /// It was running when Deck restarted for an update: start it again by itself.
+    pub resume: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]

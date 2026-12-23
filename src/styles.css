@@ -649,3 +649,62 @@ button.icon:hover { background: var(--bg-hover); color: var(--fg); }
 .inbox-proj .desk-step { margin: 0; min-width: 0; flex: 0 1 auto; }
 .desk-slim.ended .desk-slim-name { color: var(--fg-dim); }
 .inbox-ended > summary { padding: 6px var(--sp-3); border-top: 1px solid var(--border); color: var(--fg-dim); font-size: var(--fs-sm); cursor: pointer; }
+
+/* ---------------------------------------------------------------- motion */
+/* Pages and chats come in softly. Nothing moves with reduced motion. */
+#desk-view.page-in { animation: page-in .22s var(--ease); }
+@keyframes page-in { from { opacity: 0; transform: translateY(6px); } }
+#terminals > div { animation: term-in .16s var(--ease); }
+@keyframes term-in { from { opacity: .35; } }
+.desk-card, .inbox-proj { animation: card-in .2s var(--ease) both; }
+@keyframes card-in { from { opacity: 0; transform: translateY(4px); } }
+#desk-view:not(.page-in) .desk-card, #desk-view:not(.page-in) .inbox-proj { animation: none; }
+/* Working glyph: changes shape (sidebar.ts) and glows softly. */
+.st-agent::before { animation: glyph-glow 1.6s ease-in-out infinite alternate; }
+@keyframes glyph-glow { from { opacity: .7; transform: scale(.9); } to { opacity: 1; transform: scale(1.08); text-shadow: 0 0 6px color-mix(in srgb, var(--st-running) 55%, transparent); } }
+/* Loading text: a light sweeps across it. */
+.loading-text { background: linear-gradient(90deg, var(--fg-dim) 30%, var(--fg-strong) 50%, var(--fg-dim) 70%) 0 0 / 300% 100%; -webkit-background-clip: text; background-clip: text; color: transparent; animation: sweep 1.6s linear infinite; }
+@keyframes sweep { from { background-position: 100% 0; } to { background-position: 0 0; } }
+.sb-item, .ptab { transition: background-color var(--dur), color var(--dur), box-shadow var(--dur); }
+@media (prefers-reduced-motion: reduce) {
+  #desk-view.page-in, #terminals > div, .desk-card, .inbox-proj, .st-agent::before, .loading-text { animation: none; }
+  .loading-text { color: var(--fg-dim); background: none; }
+}
+
+/* ---------------------------------------------------------------- project tabs */
+#title-tabs { display: flex; align-items: stretch; gap: 2px; min-width: 0; max-width: 60%; overflow-x: auto; scrollbar-width: none; align-self: stretch; }
+#title-tabs::-webkit-scrollbar { display: none; }
+#title-tabs:empty { display: none; }
+.ptab { position: relative; flex: none; display: inline-flex; align-items: center; gap: 6px; max-width: 180px; padding: 0 var(--sp-3); color: var(--fg-dim); font-size: var(--fs-sm); border-radius: var(--radius) var(--radius) 0 0; margin-top: 4px; }
+.ptab:hover { color: var(--fg); background: var(--bg-hover); }
+.ptab.on { color: var(--fg-strong); background: var(--bg-active); }
+.ptab.on::after { content: ""; position: absolute; left: 8px; right: 8px; bottom: 0; height: 2px; border-radius: 2px 2px 0 0; background: var(--accent); animation: tab-line .2s var(--ease); }
+@keyframes tab-line { from { transform: scaleX(.3); opacity: 0; } }
+.ptab-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ptab-badge { flex: none; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 999px; background: var(--danger); color: var(--on-danger); font-size: 10px; font-weight: 700; line-height: 16px; text-align: center; }
+.ptab-glyph, .title-glyph { display: inline-block; vertical-align: -2px; margin-right: 6px; }
+#title-tabs:not(:empty) + #title-chat { padding-left: var(--sp-2); border-left: 1px solid var(--border); }
+@media (prefers-reduced-motion: reduce) { .ptab.on::after { animation: none; } }
+
+/* ---------------------------------------------------------------- usage limits */
+/* Two hairlines across the very top: weekly above, 5-hour below. They take no
+   room; hover for the numbers. Green, then amber at 70%, red at 90%. */
+#limits { position: fixed; top: 0; left: 0; right: 0; height: 4px; z-index: 60; display: flex; flex-direction: column; gap: 0; cursor: default; }
+#limits[hidden] { display: none; }
+.lim { height: 2px; background: color-mix(in srgb, var(--fg-faint) 16%, transparent); overflow: hidden; }
+.lim[hidden] { display: none; }
+.lim > i { display: block; height: 100%; transform-origin: left center; transform: scaleX(0); background: var(--success); transition: transform .6s var(--ease), background-color .3s; }
+.lim[data-level="warn"] > i { background: var(--warning); }
+.lim[data-level="bad"] > i { background: var(--danger); animation: lim-pulse 1.8s ease-in-out infinite; }
+.lim-w > i { opacity: .95; }
+.lim-f > i { opacity: .75; }
+#limits:hover .lim { height: 3px; }
+#limits:hover { height: 6px; }
+@keyframes lim-pulse { 50% { opacity: .5; } }
+@media (prefers-reduced-motion: reduce) { .lim > i { transition: none; animation: none; } }
+
+#title-model { flex: none; color: var(--fg-dim); font-size: var(--fs-sm); padding: 2px var(--sp-2); border-radius: var(--radius); background: var(--bg-active); white-space: nowrap; }
+#title-model[hidden] { display: none; }
+/* The chat name gives way before the project tabs do. */
+#title-chat { flex: 0 10 auto; }
+#title-tabs { flex: 0 1 auto; }

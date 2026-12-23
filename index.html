@@ -6,13 +6,16 @@
     <title>Claude Deck</title>
   </head>
   <body>
+    <div id="limits" hidden role="img"><div class="lim lim-w"><i></i></div><div class="lim lim-f"><i></i></div></div>
     <div id="app">
       <aside id="sidebar"></aside>
       <main id="main">
         <header id="titlebar" data-tauri-drag-region>
+          <nav id="title-tabs" aria-label="Projects"></nav>
           <span id="title-chat" data-tauri-drag-region></span>
           <span id="title-path" data-tauri-drag-region></span>
           <span class="grow" data-tauri-drag-region></span>
+          <span id="title-model" hidden></span>
           <button id="title-command" class="tb-btn" title="Tell Deck what to do (⌘⇧Space)" aria-label="Tell Deck what to do"></button>
           <button id="title-voice" class="tb-btn" hidden title="Voice input (⌘⇧D)" aria-label="Voice input"></button>
           <button id="title-finished" class="tb-btn" hidden title="Shells and agents that finished in this chat" aria-label="Finished shells and agents"></button>

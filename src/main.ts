@@ -31,8 +31,10 @@ import {
   type RecentProject,
   type SearchRow,
   type SessionInfo,
+  claudeGlyph,
 } from "./sidebar";
 import { byGroup, chatGroup } from "./order";
+import { noteCached, noteUsage, renderLimits, renderModel, type Usage } from "./usage";
 
 const INSTALL_URL = "https://docs.anthropic.com/en/docs/claude-code";
 
@@ -89,6 +91,8 @@ interface OpenChat {
   active: boolean;
   queue: string[];
   gate: boolean;
+  /** Was running when Deck restarted for an update: start it again by itself. */
+  resume?: boolean;
 }
 
 /** A session of this project running in another terminal (iTerm, …). */
@@ -507,7 +511,10 @@ function render() {
     inboxCount: S.chats.filter(needsAttention).length + S.collisions.length,
     monitor: monitor.stripFor(S.view === "system"),
   });
+  renderTabs();
   const titles = { inbox: "Inbox", today: "Today", news: "What's new", keys: "Shortcuts", system: "System" } as const;
+  const working = S.view === "chat" && !!active && !active.exited && active.status === "running";
+  $("title-chat").classList.toggle("working", working);
   $("title-chat").textContent =
     S.view !== "chat"
       ? titles[S.view]
@@ -518,20 +525,102 @@ function render() {
           : S.current
             ? S.current.name
             : "Claude Deck";
-  $("title-path").textContent = S.view === "news" || S.view === "keys" || S.view === "system" ? "" : S.view !== "chat" ? "All projects" : S.current ? S.current.path.replace(S.info?.home ?? "\0", "~") : "";
+  if (working) $("title-chat").prepend(claudeGlyph("st st-agent title-glyph"));
+  // With project tabs the path is in the tab's tooltip.
+  const tabs = $("title-tabs").childElementCount > 0;
+  $("title-path").textContent = S.view === "news" || S.view === "keys" || S.view === "system" ? "" : S.view !== "chat" ? "All projects" : S.current && !tabs ? S.current.path.replace(S.info?.home ?? "\0", "~") : "";
   renderEmpty(active || ext);
   renderPermBar(active);
   renderDesk();
   activity.update(actChats().find((c) => c.active) ?? null);
   renderVoiceButton();
+  renderUsage();
   renderFinishedButton();
   renderReviewButton();
   updateBadge();
   rememberChats();
+  if (updateWhenQuiet && !busyChats().length) void restartForUpdate();
+}
+
+// ---------------------------------------------------------------- project tabs
+/** Projects with open chats (and the current one) as tabs in the title bar. The
+ *  order is remembered, so tabs don't jump when you switch. */
+const TABS_KEY = "deck.tabs.v1";
+let tabOrder: string[] = (() => {
+  try {
+    const v = JSON.parse(localStorage.getItem(TABS_KEY) ?? "[]");
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string").slice(0, 50) : [];
+  } catch {
+    return [];
+  }
+})();
+let tabsKey = "";
+
+function renderTabs() {
+  const el = $("title-tabs");
+  const open = new Set(S.chats.filter((c) => !c.exited || c.asleep).map((c) => c.project));
+  if (S.current) open.add(S.current.path);
+  const known = new Set(S.projects.map((p) => p.path));
+  const next = [...tabOrder.filter((p) => open.has(p) && known.has(p)), ...[...open].filter((p) => known.has(p) && !tabOrder.includes(p))];
+  if (next.join("\n") !== tabOrder.join("\n")) {
+    tabOrder = next;
+    try {
+      localStorage.setItem(TABS_KEY, JSON.stringify(tabOrder));
+    } catch {
+      /* not saved */
+    }
+  }
+  // One tab is just the title: show tabs from two projects on.
+  const list = tabOrder.length > 1 ? tabOrder : [];
+  const info = list.map((p) => {
+    const chats = S.chats.filter((c) => c.project === p);
+    return {
+      p,
+      needs: chats.filter(needsAttention).length,
+      busy: chats.some((c) => !c.exited && c.status === "running"),
+      on: p === S.current?.path && S.view === "chat",
+    };
+  });
+  const key = JSON.stringify(info);
+  if (key === tabsKey) return;
+  tabsKey = key;
+  el.replaceChildren();
+  for (const t of info) {
+    const b = el.appendChild(document.createElement("button"));
+    b.type = "button";
+    b.className = `ptab${t.on ? " on" : ""}`;
+    b.setAttribute("aria-current", t.on ? "page" : "false");
+    if (t.busy) b.appendChild(claudeGlyph("st st-agent ptab-glyph"));
+    const name = b.appendChild(document.createElement("span"));
+    name.className = "ptab-name";
+    name.textContent = projName(t.p);
+    if (t.needs) {
+      const n = b.appendChild(document.createElement("span"));
+      n.className = "ptab-badge";
+      n.textContent = String(t.needs);
+    }
+    b.title = `${t.p.replace(S.info?.home ?? "\0", "~")}${t.needs ? `\n${t.needs} need${t.needs === 1 ? "s" : ""} you` : ""}${t.busy ? "\nClaude is working" : ""}`;
+    b.onclick = () => {
+      if (S.view !== "chat") setView("chat");
+      if (S.current?.path !== t.p) void switchProject(t.p);
+    };
+  }
+  if (info.length) el.lastElementChild?.scrollIntoView({ inline: "nearest" });
 }
 
 // ---------------------------------------------------------------- views
+let pageInTimer = 0;
 function setView(v: View) {
+  // Pages slide in; a page replaced by another page too.
+  if (v !== S.view && v !== "chat") {
+    const d = $("desk-view");
+    d.classList.remove("page-in");
+    void d.offsetWidth;
+    d.classList.add("page-in");
+    // Only the first draw of a page animates, not every update after it.
+    window.clearTimeout(pageInTimer);
+    pageInTimer = window.setTimeout(() => d.classList.remove("page-in"), 320);
+  }
   // A different page starts at its top (the pages keep their scroll across re-renders).
   if (v !== S.view) for (const s of $("desk-view").querySelectorAll<HTMLElement>(".desk-scroll")) s.scrollTop = 0;
   S.view = v;
@@ -702,6 +791,13 @@ function renderVoiceButton() {
   b.classList.toggle("on", voice.openMode === "write");
   $("title-command").classList.toggle("on", voice.openMode === "command");
 }
+
+function renderUsage() {
+  renderLimits($("limits"));
+  renderModel($("title-model"), S.view === "chat" ? (activeChat()?.id ?? null) : null);
+}
+// Reset times pass and "updated Xm ago" ages; once a minute is plenty.
+window.setInterval(() => renderLimits($("limits")), 60_000);
 
 /** "✓ N" in the title bar: finished shells/agents of the chat in view, out of the way. */
 function renderFinishedButton() {
@@ -1426,6 +1522,7 @@ function rememberChats() {
     active: S.activeByProject.get(c.project) === c.id,
     queue: [...c.outbox, ...c.queue],
     gate: c.gate,
+    resume: restartingForUpdate && !c.exited && !c.asleep,
   }));
   const json = JSON.stringify(chats);
   if (json === remembered) return;
@@ -1455,11 +1552,25 @@ async function restoreChats() {
       queue: o.queue,
       gate: o.gate,
     };
-    S.chats.push({ ...base, term: makeTerminal(base) });
+    const chat = { ...base, term: makeTerminal(base) };
+    S.chats.push(chat);
     if (o.active) S.activeByProject.set(o.project, base.id);
     scheduleSummary(o.project, o.sessionId, 800);
+    if (o.resume) resumeAfterUpdate.push(chat);
   }
   remembered = "";
+}
+
+/** After an update: start the chats that were running, one after another. */
+const resumeAfterUpdate: Chat[] = [];
+async function resumeChatsAfterUpdate() {
+  const list = resumeAfterUpdate.splice(0);
+  for (const c of list) {
+    if (!S.chats.includes(c) || !c.asleep) continue;
+    await wakeChat(c);
+    await new Promise((r) => setTimeout(r, 400));
+  }
+  if (list.length) toast(`Updated. ${list.length} chat${list.length === 1 ? " is" : "s are"} running again where ${list.length === 1 ? "it" : "they"} left off.`);
 }
 
 /** Start a restored chat, unless its session is now running somewhere else. */
@@ -1830,22 +1941,42 @@ async function openHooksModal() {
 }
 
 // ---------------------------------------------------------------- updates
+/** Chats in the middle of something: working, asking, or waiting for a permission. */
+const busyChats = () => S.chats.filter((c) => !c.exited && (c.status === "running" || c.status === "waiting" || hasPerm(c)));
+
+let updateWhenQuiet = false;
+let restartingForUpdate = false;
+
 async function installUpdate() {
   if (updater.state.kind !== "installed") {
     const ok = await updater.downloadAndInstall();
     if (!ok) return;
   }
-  const running = S.chats.filter((c) => !c.exited).length;
-  if (running > 0) {
+  const busy = busyChats().length;
+  if (busy > 0) {
     const ok = await ask(
-      `Restarting will stop ${running} running chat${running === 1 ? "" : "s"}; ${running === 1 ? "it reopens" : "they reopen"} afterwards where the conversation left off.`,
-      { title: "Restart to update", kind: "warning", okLabel: "Restart", cancelLabel: "Later" },
+      `${busy} chat${busy === 1 ? " is" : "s are"} working. Deck can update as soon as ${busy === 1 ? "it finishes" : "they finish"}, then start every chat again where it left off.`,
+      { title: "Update when chats finish", kind: "info", okLabel: "Update when they finish", cancelLabel: "Update now" },
     );
-    if (!ok) {
+    if (ok) {
+      updateWhenQuiet = true;
+      toast("Deck will update when the working chats finish.");
       focusActive();
       return;
     }
   }
+  await restartForUpdate();
+}
+
+/** Save which chats were running, stop them, restart: they start again by themselves. */
+async function restartForUpdate() {
+  if (restartingForUpdate) return;
+  restartingForUpdate = true;
+  updateWhenQuiet = false;
+  remembered = "";
+  rememberChats();
+  const chats = S.chats.map((c) => ({ project: c.project, sessionId: c.sessionId, name: c.name, active: S.activeByProject.get(c.project) === c.id, queue: [...c.outbox, ...c.queue], gate: c.gate, resume: !c.exited && !c.asleep }));
+  await invoke("set_open_chats", { chats }).catch(() => {});
   await invoke("pty_kill_all").catch(() => {});
   await relaunch();
 }
@@ -2047,6 +2178,11 @@ async function init() {
   // After a reload of the page, nothing may still be listening.
   void invoke("voice_cancel", { run: Date.now() });
   await listen<string>("menu", (e) => onMenu(e.payload));
+  await listen<{ chatId: string; usage: Usage }>("chat-usage", (e) => {
+    if (!chatById(e.payload.chatId)) return;
+    noteUsage(e.payload.chatId, e.payload.usage);
+    renderUsage();
+  });
   await listen<{ chatId: string; state: string }>("chat-state", (e) => {
     const c = chatById(e.payload.chatId);
     if (!c) return;
@@ -2195,6 +2331,13 @@ async function init() {
   void checkClaude();
   void checkFolderAccess();
   updater.start();
+  void resumeChatsAfterUpdate();
+  void invoke<Usage>("usage_cached")
+    .then((u) => {
+      noteCached(u);
+      renderUsage();
+    })
+    .catch(() => {});
 }
 
 void init();
