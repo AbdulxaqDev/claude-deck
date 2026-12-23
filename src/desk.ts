@@ -5,7 +5,7 @@ import { renderMarkdown } from "./liveview";
 import { unsaidCard, whyRequest, type Unsaid } from "./unsaid";
 import { proofChip, proofTone, unproven, type Collision, type Proof } from "./trust";
 import { relTime, statusIcon, type ChatStatus } from "./sidebar";
-import { byGroup, chatGroup, search, type Group } from "./order";
+import { byGroup, chatGroup, plainLine, search, type Group } from "./order";
 
 export interface PermRequest {
   id: string;
@@ -433,12 +433,12 @@ export class Desk {
     const row = h("div", `desk-slim${c.exited ? " ended" : ""}`);
     row.appendChild(perm ? h("span", "st st-waiting") : statusIcon({ ...c, tone: c.proof ? proofTone(c.proof) : undefined }));
     row.appendChild(h("span", "desk-slim-name", c.name));
-    const what = c.asleep ? "Paused" : c.activity || c.step;
+    const what = c.asleep ? "Paused" : c.activity || (c.step ? plainLine(c.step) : null);
     if (what) row.appendChild(h("span", "desk-step", what));
     row.appendChild(h("span", "grow"));
     if (c.tag) row.appendChild(h("span", "tag", c.tag));
     if (c.updatedMs) row.appendChild(h("span", "desk-time", relTime(c.updatedMs)));
-    row.title = [c.name, c.step, c.activity].filter(Boolean).join("\n");
+    row.title = [c.name, c.step && plainLine(c.step), c.activity].filter(Boolean).join("\n");
     clickable(row, c.id, () => this.a.open(c.id));
     return row;
   }

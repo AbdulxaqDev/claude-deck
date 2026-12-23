@@ -5,7 +5,7 @@
 
 import { clickable, h, keepFocus } from "./dom";
 import { icon } from "./icons";
-import { folded as isFolded, GROUP_LABEL, GROUPS, search, setFolded, type Group, type Searchable } from "./order";
+import { folded as isFolded, GROUP_LABEL, GROUPS, plainLine, search, setFolded, type Group, type Searchable } from "./order";
 import { isCollapsed, resizeHandle, showRail, toggleSidebar } from "./layout";
 import type { UpdateState } from "./updater";
 
@@ -726,7 +726,7 @@ export class Sidebar {
     const text = row.appendChild(h("span", "label"));
     text.appendChild(h("span", "name", c.name));
     if (c.perm) text.appendChild(h("span", "step perm-note", "Needs permission"));
-    else if (c.step) text.appendChild(h("span", "step", c.step));
+    else if (c.step) text.appendChild(h("span", "step", plainLine(c.step)));
     if (c.activity) {
       const act = text.appendChild(h("span", "act-line"));
       act.appendChild(h("span", `act-dot${c.activity.live ? " live" : ""}`));

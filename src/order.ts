@@ -111,3 +111,18 @@ export function setFolded(key: string, v: boolean) {
     // Storage full or blocked: folding still works for this run.
   }
 }
+
+/** Markdown as one plain line for a row: no code fences, backticks, stars,
+ *  headings, quotes, list markers or link targets. Words with - or _ stay intact. */
+export function plainLine(s: string): string {
+  return s
+    .replace(/```[a-zA-Z0-9_+-]*\n?/g, " ")
+    .replace(/`([^`\n]*)`/g, "$1")
+    .replace(/!?\[([^\]\n]*)\]\([^)\n]*\)/g, "$1")
+    .replace(/(\*\*|__)(?=\S)([\s\S]*?\S)\1/g, "$2")
+    .replace(/(^|[\s(])[*_](?=\S)([^*_\n]*?\S)[*_](?=[\s).,:;!?]|$)/g, "$1$2")
+    .replace(/^\s{0,3}(#{1,6}\s+|>\s?|[-*+]\s+|\d+[.)]\s+)/gm, "")
+    .replace(/`/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
