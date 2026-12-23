@@ -331,8 +331,9 @@ export class Sidebar {
       const index = new Map(order.map((c, i) => [c.id, i]));
       for (const g of GROUPS) {
         const list = order.filter((c) => c.group === g);
-        if (g === "ended") this.drawNewRow(m, scroll);
         if (!list.length) continue;
+        // "New chat" sits above finished chats, or at the end when there are none (below).
+        if (g === "ended") this.drawNewRow(m, scroll);
         const foldable = g === "ended";
         const shut = foldable && isFolded("ended");
         scroll.appendChild(this.section(`${GROUP_LABEL[g]} · ${list.length}`, foldable ? "ended" : null, shut, g));
