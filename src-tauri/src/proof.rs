@@ -1449,7 +1449,9 @@ mod tests {
                 let _ = evaluate(&cmd.repeat(n), Some(true), &cmd.repeat(n));
             }
         }
-        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        // ~3 s in a debug build on a laptop; shared CI machines are several times
+        // slower. The bound only has to catch runaway (super-linear) parsing.
+        assert!(start.elapsed() < std::time::Duration::from_secs(30));
     }
 
     #[test]
