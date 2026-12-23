@@ -5,6 +5,7 @@ import { renderMarkdown } from "./liveview";
 import { unsaidCard, whyRequest, type Unsaid } from "./unsaid";
 import { proofChip, proofTone, unproven, type Collision, type Proof } from "./trust";
 import { relTime, statusIcon, type ChatStatus } from "./sidebar";
+import { byGroup, chatGroup, search, type Group } from "./order";
 
 export interface PermRequest {
   id: string;
@@ -42,6 +43,11 @@ export interface DeskChat {
   /** Why the task queue stopped. */
   blocked: string | null;
   updatedMs: number | null;
+  projectPath: string;
+  /** Restored after a restart, not started yet. */
+  asleep?: boolean;
+  /** Running shells/agents, e.g. "2 shells · 1 agent". */
+  activity?: string | null;
 }
 
 export interface DeskActions {
@@ -57,6 +63,8 @@ export interface DeskActions {
   openSetup(): void;
   dismiss(ids: string[]): void;
   dismissCollision(c: Collision): void;
+  /** Draw the page again (the search text changed). */
+  refresh(): void;
 }
 
 export interface RecapSession {
@@ -168,22 +176,41 @@ export class Desk {
     private a: DeskActions,
   ) {}
 
+  private query = "";
+  private searchEl: HTMLInputElement | null = null;
+  private openBlocks = new Set<string>();
+  private shutBlocks = new Set<string>();
+
+  /** Inbox: what needs you first (all projects), then collisions, then one
+   *  block per project with its chats; ended chats folded at the end of each. */
   renderInbox(chats: DeskChat[], perms: PermRequest[], collisions: Collision[], live: boolean) {
     const focusKey = (document.activeElement as HTMLElement | null)?.dataset?.draft;
+    const searching = document.activeElement === this.searchEl;
+    const caret = searching ? [this.searchEl!.selectionStart, this.searchEl!.selectionEnd] : null;
     const r = this.root;
     const scroll = r.querySelector(".desk-scroll")?.scrollTop ?? 0;
     r.replaceChildren();
     const page = r.appendChild(h("div", "desk-scroll"));
     const inner = page.appendChild(h("div", "desk"));
-    inner.appendChild(h("h1", undefined, "Inbox"));
+    const top = inner.appendChild(h("div", "desk-top"));
+    top.appendChild(h("h1", undefined, "Inbox"));
+    top.appendChild(this.searchField());
 
     const byChat = new Map<string, PermRequest[]>();
     for (const p of perms) byChat.set(p.chatId, [...(byChat.get(p.chatId) ?? []), p]);
-    const needs = chats.filter((c) => byChat.has(c.id) || (!c.exited && c.status === "waiting") || (c.unread && c.status === "done") || !!c.blocked);
+    const group = (c: DeskChat): Group => chatGroup({ ...c, perm: byChat.has(c.id) });
+    const q = this.query.trim();
+    const visible = q
+      ? search(
+          chats.map((c) => ({ ...c, text: [c.step, c.lastAssistant?.slice(0, 300)].filter(Boolean).join(" "), rank: 0, mtimeMs: c.updatedMs ?? 0 })),
+          q,
+          200,
+        )
+      : chats;
+    const needs = visible.filter((c) => group(c) === "needs");
+    // Permissions first, then questions, then the rest; the longest waiting first.
     const rank = (c: DeskChat) => (byChat.has(c.id) ? 0 : c.status === "waiting" ? 1 : 2);
-    needs.sort((a, b) => rank(a) - rank(b));
-    const working = chats.filter((c) => !needs.includes(c) && !c.exited && c.status === "running");
-    const rest = chats.filter((c) => !needs.includes(c) && !working.includes(c));
+    needs.sort((a, b) => rank(a) - rank(b) || (a.updatedMs ?? 0) - (b.updatedMs ?? 0));
 
     inner.appendChild(h("div", "desk-sec", `NEEDS YOU · ${needs.length}`));
     if (!live) {
@@ -191,25 +218,30 @@ export class Desk {
       box.appendChild(h("p", "desk-clear", "Deck can't see when Claude needs you. Turn on live status to fill this Inbox."));
       const on = box.appendChild(h("button", "btn primary", "Turn on live status"));
       on.onclick = () => this.a.openSetup();
-    } else if (!needs.length) inner.appendChild(h("p", "desk-clear", "All clear — nothing is waiting on you."));
+    } else if (!needs.length) inner.appendChild(h("p", "desk-clear", q ? "Nothing that needs you matches." : "All clear. Nothing is waiting on you."));
     for (const c of needs) inner.appendChild(this.needCard(c, byChat.get(c.id) ?? []));
-    if (collisions.length) {
+    if (collisions.length && !q) {
       inner.appendChild(h("div", "desk-sec", `COLLISIONS · ${collisions.length}`));
       for (const c of collisions) inner.appendChild(this.collisionCard(c));
     }
 
-    if (working.length) {
-      inner.appendChild(h("div", "desk-sec", `WORKING · ${working.length}`));
-      for (const c of working) inner.appendChild(this.slimRow(c));
-    }
-    if (rest.length) {
-      inner.appendChild(h("div", "desk-sec", "OTHER CHATS"));
-      for (const c of rest) inner.appendChild(this.slimRow(c));
-    }
-    if (!chats.length) inner.appendChild(h("p", "desk-clear", "No chats open. Open a project and start a chat — everything that needs you shows up here."));
+    // One block per project: busy projects first, then the most recent.
+    const rest = visible.filter((c) => group(c) !== "needs");
+    const projects = new Map<string, DeskChat[]>();
+    for (const c of rest) projects.set(c.projectPath, [...(projects.get(c.projectPath) ?? []), c]);
+    const busy = (list: DeskChat[]) => list.some((c) => group(c) === "working");
+    const newest = (list: DeskChat[]) => Math.max(0, ...list.map((c) => c.updatedMs ?? 0));
+    const blocks = [...projects.entries()].sort(([, a], [, b]) => Number(busy(b)) - Number(busy(a)) || newest(b) - newest(a));
+    if (blocks.length) inner.appendChild(h("div", "desk-sec", "PROJECTS"));
+    for (const [path, list] of blocks) inner.appendChild(this.projectBlock(path, list, group, chats, byChat, !!q));
+    if (!chats.length) inner.appendChild(h("p", "desk-clear", "No chats open. Open a project and start a chat. Everything that needs you shows up here."));
+    else if (q && !visible.length) inner.appendChild(h("p", "desk-clear", `Nothing matches “${q}”.`));
     requestAnimationFrame(() => {
       page.scrollTop = scroll;
-      if (focusKey) {
+      if (caret && this.searchEl) {
+        this.searchEl.focus();
+        this.searchEl.setSelectionRange(caret[0], caret[1]);
+      } else if (focusKey) {
         const ta = r.querySelector<HTMLTextAreaElement>(`[data-draft="${CSS.escape(focusKey)}"]`);
         if (ta) {
           ta.focus();
@@ -217,6 +249,73 @@ export class Desk {
         }
       }
     });
+  }
+
+  /** Put the cursor in the Inbox search (⌘K while the Inbox is open). */
+  focusSearch() {
+    this.searchEl?.focus();
+    this.searchEl?.select();
+  }
+
+  private searchField(): HTMLInputElement {
+    let inp = this.searchEl;
+    if (!inp) {
+      inp = this.searchEl = h("input", "desk-search");
+      inp.type = "search";
+      inp.placeholder = "Search chats in every project";
+      inp.spellcheck = false;
+      inp.maxLength = 80;
+      inp.setAttribute("aria-label", "Search the Inbox");
+      inp.oninput = () => {
+        this.query = this.searchEl!.value;
+        this.a.refresh();
+      };
+      inp.onkeydown = (e) => {
+        e.stopPropagation();
+        if (e.key === "Escape" && this.searchEl!.value) {
+          e.preventDefault();
+          this.searchEl!.value = this.query = "";
+          this.a.refresh();
+        }
+      };
+    }
+    inp.value = this.query;
+    return inp;
+  }
+
+  private projectBlock(path: string, list: DeskChat[], group: (c: DeskChat) => Group, all: DeskChat[], perms: Map<string, PermRequest[]>, searching: boolean): HTMLElement {
+    const det = h("details", "inbox-proj");
+    // Open by default; remembered for this run.
+    det.open = searching || !this.shutBlocks.has(path);
+    det.ontoggle = () => {
+      if (!det.isConnected || searching) return;
+      if (det.open) this.shutBlocks.delete(path);
+      else this.shutBlocks.add(path);
+    };
+    const mine = all.filter((c) => c.projectPath === path);
+    const count = (g: Group) => mine.filter((c) => group(c) === g).length;
+    const sum = det.appendChild(h("summary", "inbox-proj-head"));
+    sum.appendChild(h("span", "inbox-proj-name", list[0]?.projectName ?? path));
+    sum.title = path;
+    const parts = [
+      [count("needs"), "need you"],
+      [count("working"), "working"],
+      [count("ready"), "ready"],
+    ].filter(([n]) => n) as [number, string][];
+    sum.appendChild(h("span", "inbox-proj-count", parts.map(([n, w]) => `${n} ${n === 1 && w === "need you" ? "needs you" : w}`).join(" · ")));
+    const sorted = byGroup(list, group);
+    const live = sorted.filter((c) => group(c) !== "ended");
+    const ended = sorted.filter((c) => group(c) === "ended");
+    for (const c of live) det.appendChild(this.slimRow(c, perms.has(c.id)));
+    if (ended.length) {
+      const e = det.appendChild(h("details", "inbox-ended"));
+      const key = `ended:${path}`;
+      remembered(e, this.openBlocks, key);
+      if (searching) e.open = true;
+      e.appendChild(h("summary", undefined, `Ended · ${ended.length}`));
+      for (const c of ended) e.appendChild(this.slimRow(c, false));
+    }
+    return det;
   }
 
   private head(c: DeskChat, parent: HTMLElement) {
@@ -296,20 +395,22 @@ export class Desk {
   private collisionCard(c: Collision): HTMLElement {
     const card = h("div", "desk-card collision");
     const top = card.appendChild(h("div", "desk-head"));
-    top.appendChild(h("span", "warn-ico", "⚠"));
-    for (const [i, t] of [c.a, c.b].entries()) {
-      if (i) top.appendChild(h("span", "desk-proj", "and"));
+    top.appendChild(h("span", "warn-ico", "⚠\uFE0E"));
+    for (const [i, t] of c.chats.entries()) {
+      if (i) top.appendChild(h("span", "desk-proj", i === c.chats.length - 1 ? "and" : ","));
       const b = top.appendChild(h("button", "desk-name", t.name));
       b.onclick = () => this.a.open(t.id);
     }
-    top.appendChild(h("span", "desk-proj", c.a.projectName));
-    card.appendChild(h("div", "desk-why", `Both changed ${c.files.length === 1 ? "this file" : `these ${c.files.length} files`} in the last hour. One may overwrite the other.`));
+    top.appendChild(h("span", "desk-proj", c.chats[0]?.projectName ?? ""));
+    const n = c.chats.length;
+    card.appendChild(h("div", "desk-why", `${n === 2 ? "Both" : `These ${n} chats`} changed ${c.files.length === 1 ? "this file" : `these ${c.files.length} files`} in the last hour. One may overwrite another.`));
     const fl = card.appendChild(h("div", "desk-files"));
     for (const f of c.files.slice(0, 12)) fl.appendChild(h("code", undefined, f));
+    if (c.files.length > 12) fl.appendChild(h("span", "rv-dim", `+${c.files.length - 12} more`));
     const row = card.appendChild(h("div", "desk-actions")).appendChild(h("div", "row"));
-    if (c.a.canSend || c.b.canSend) {
-      const both = c.a.canSend && c.b.canSend;
-      const tell = row.appendChild(h("button", "btn primary", both ? "Tell both chats" : `Tell “${c.a.canSend ? c.a.name : c.b.name}”`));
+    const can = c.chats.filter((t) => t.canSend);
+    if (can.length) {
+      const tell = row.appendChild(h("button", "btn primary", can.length === n ? (n === 2 ? "Tell both chats" : `Tell all ${n} chats`) : can.length === 1 ? `Tell “${can[0].name}”` : `Tell ${can.length} chats`));
       tell.title = "Ask them to re-read the shared files and keep each other's changes";
       tell.onclick = () => this.a.warnBoth(c);
     }
@@ -327,14 +428,18 @@ export class Desk {
     return det;
   }
 
-  private slimRow(c: DeskChat): HTMLElement {
-    const row = h("div", "desk-slim");
-    this.head(c, row);
-    if (c.step) row.appendChild(h("div", "desk-step", c.step));
-    clickable(row, c.id, (e) => {
-      if ((e.target as HTMLElement).closest("button")) return;
-      this.a.open(c.id);
-    });
+  /** One line: icon, name, what it is doing (or its running shells/agents), time. */
+  private slimRow(c: DeskChat, perm: boolean): HTMLElement {
+    const row = h("div", `desk-slim${c.exited ? " ended" : ""}`);
+    row.appendChild(perm ? h("span", "st st-waiting") : statusIcon({ ...c, tone: c.proof ? proofTone(c.proof) : undefined }));
+    row.appendChild(h("span", "desk-slim-name", c.name));
+    const what = c.asleep ? "Paused" : c.activity || c.step;
+    if (what) row.appendChild(h("span", "desk-step", what));
+    row.appendChild(h("span", "grow"));
+    if (c.tag) row.appendChild(h("span", "tag", c.tag));
+    if (c.updatedMs) row.appendChild(h("span", "desk-time", relTime(c.updatedMs)));
+    row.title = [c.name, c.step, c.activity].filter(Boolean).join("\n");
+    clickable(row, c.id, () => this.a.open(c.id));
     return row;
   }
 

@@ -1,9 +1,11 @@
-// Sidebar rendering: project switcher, CHATS, HISTORY, hooks footer.
+// Sidebar rendering: project switcher, search, chats grouped by state
+// (needs you, working, ready, ended), HISTORY, hooks footer.
 // Rebuilt from a plain model on every change (lists are small). All user text
 // goes through textContent — never innerHTML.
 
 import { clickable, h, keepFocus } from "./dom";
 import { icon } from "./icons";
+import { folded as isFolded, GROUP_LABEL, GROUPS, search, setFolded, type Group, type Searchable } from "./order";
 import { isCollapsed, resizeHandle, showRail, toggleSidebar } from "./layout";
 import type { UpdateState } from "./updater";
 
@@ -41,6 +43,18 @@ export interface ChatView {
   collision?: string | null;
   /** Running shells/agents (activity.ts). */
   activity?: { text: string; live: boolean; title: string } | null;
+  /** Where it is listed (see order.ts). */
+  group: Group;
+}
+
+/** One thing ⌘K can find: an open chat in any project, or a saved session. */
+export interface SearchRow extends Searchable {
+  key: string;
+  projectPath: string;
+  /** In the project that is open now. */
+  here: boolean;
+  chat?: ChatView;
+  history?: SessionInfo;
 }
 
 export type Editing = { kind: "new" } | { kind: "rename"; chatId: string } | null;
@@ -65,6 +79,8 @@ export interface SidebarModel {
   inboxCount: number;
   /** The system monitor strip, shown above the footer (kept across rebuilds). */
   monitor?: HTMLElement;
+  /** Everything search can find, across recent projects. */
+  search: SearchRow[];
 }
 
 export interface SidebarActions {
@@ -80,6 +96,10 @@ export interface SidebarActions {
   cancelEdit(): void;
   closeChat(id: string): void;
   openHistory(s: SessionInfo): void;
+  /** A saved session of any recent project (switches project first). */
+  openHistoryIn(project: string, s: SessionInfo): void;
+  /** Search was opened: load the other projects' history. */
+  searchOpened(): void;
   openHooks(): void;
   openInbox(): void;
   openToday(): void;
@@ -101,8 +121,46 @@ export function relTime(ms: number): string {
   return new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 
+/** Claude at work: Claude Code's own spinner glyphs (· ✢ ✳ ✶ ✻ ✽ and back), not
+ *  Anthropic's logo. One shared timer sets the glyph as a CSS variable on the
+ *  page, so every icon moves together, rebuilt rows never restart, and nothing
+ *  runs while no Claude is working, the window is hidden or motion is reduced. */
+const GLYPHS = ["·", "✢", "✳\uFE0E", "✶", "✻", "✽", "✻", "✶", "✳\uFE0E", "✢"];
+let glyphTimer = 0;
+let glyphFrame = 0;
+const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)");
+
+function glyphTick() {
+  if (document.hidden || reduceMotion.matches || !document.querySelector(".st-agent")) {
+    window.clearInterval(glyphTimer);
+    glyphTimer = 0;
+    return;
+  }
+  glyphFrame = (glyphFrame + 1) % GLYPHS.length;
+  document.documentElement.style.setProperty("--claude-glyph", `"${GLYPHS[glyphFrame]}"`);
+}
+
+function startGlyphs() {
+  if (!glyphTimer && !reduceMotion.matches && !document.hidden) glyphTimer = window.setInterval(glyphTick, 120);
+}
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && document.querySelector(".st-agent")) startGlyphs();
+});
+
+export function claudeGlyph(cls = "st st-agent"): HTMLElement {
+  const el = h("span", cls);
+  el.setAttribute("aria-hidden", "true");
+  queueMicrotask(startGlyphs);
+  return el;
+}
+
 export function statusIcon(c: { status: ChatStatus; unread: boolean; exited: boolean; tone?: "good" | "warn" | "bad" }): HTMLElement {
   const st = c.exited ? "exited" : (c.status ?? "none");
+  if (st === "running") {
+    const el = claudeGlyph();
+    el.title = "Claude is working…";
+    return el;
+  }
   const el = h("span", `st st-${st}${c.unread && st === "done" ? " unread" : ""}${st === "done" && c.tone ? ` tone-${c.tone}` : ""}`);
   el.title = {
     running: "Working…",
@@ -138,6 +196,8 @@ export class Sidebar {
   }
 
   private menuOpen = false;
+  private scrollTop = 0;
+  private scrollKey = "list";
   private last: SidebarModel | null = null;
   /** Find chat (⌘K): a filter over chats and history. */
   private filterOpen = false;
@@ -169,6 +229,7 @@ export class Sidebar {
 
   /** Open "Find chat" and put the cursor in it (⌘K). */
   openFilter() {
+    if (!this.filterOpen) this.a.searchOpened();
     this.filterOpen = true;
     this.filterSel = 0;
     this.redraw();
@@ -190,6 +251,8 @@ export class Sidebar {
     const r = this.root;
     const rail = isCollapsed() && !m.editing && !this.filterOpen;
     showRail(rail);
+    const old = r.querySelector<HTMLElement>(".sb-scroll");
+    if (old) this.scrollTop = old.scrollTop;
     r.replaceChildren();
     r.appendChild(h("div", "sb-drag")).setAttribute("data-tauri-drag-region", "");
     const tog = r.appendChild(h("button", "sb-toggle"));
@@ -242,61 +305,96 @@ export class Sidebar {
       clickable(news, "news", () => this.a.openNews());
     }
 
-    const scroll = r.appendChild(h("div", "sb-scroll"));
-    if (m.current) {
-      // CHATS
-      const sec = scroll.appendChild(h("div", "sb-section"));
-      sec.appendChild(h("span", "grow", "CHATS"));
-      const find = sec.appendChild(h("button", this.filterOpen ? "on" : undefined));
-      find.type = "button";
-      find.dataset.key = "sb-find";
-      find.title = "Find a chat (⌘K)";
-      find.setAttribute("aria-label", "Find a chat");
-      find.appendChild(icon("search", 14));
-      find.onclick = () => (this.filterOpen ? this.closeFilter() : this.openFilter());
-      const plus = sec.appendChild(h("button"));
-      plus.type = "button";
-      plus.dataset.key = "sb-plus";
-      plus.title = "New chat (⌘T)";
-      plus.setAttribute("aria-label", "New chat");
-      plus.appendChild(icon("plus", 15));
-      plus.onclick = () => this.a.startNewChat();
-      if (this.filterOpen) {
-        this.drawFiltered(m, scroll);
-        if (m.monitor) r.appendChild(m.monitor);
-        this.drawFooter(m, r);
-        r.appendChild(resizeHandle());
-        return;
-      }
-      m.chats.forEach((c, i) => scroll.appendChild(this.chatRow(m, c, i)));
-      if (m.editing?.kind === "new") {
-        const row = scroll.appendChild(h("div", "sb-item"));
-        row.appendChild(h("span", "st st-none"));
-        row.appendChild(this.input(m, "Name (optional), then Enter"));
-      } else {
-        const add = scroll.appendChild(h("div", "sb-item sb-new"));
-        add.appendChild(h("span", "st")).appendChild(icon("plus", 14));
-        add.appendChild(h("span", "label", "New chat"));
-        add.appendChild(h("span", "meta", "⌘T"));
-        clickable(add, "new", () => this.a.startNewChat());
-      }
+    // Search: always visible, across every recent project (⌘K).
+    r.appendChild(this.searchBox(m));
 
-      // HISTORY
-      const hs = scroll.appendChild(h("div", "sb-section"));
-      hs.appendChild(h("span", "grow", "HISTORY"));
-      if (m.history.length === 0) scroll.appendChild(h("div", "sb-empty", "No saved sessions"));
-      for (const s of m.history) {
-        const row = scroll.appendChild(h("div", "sb-item history"));
-        row.title = `${s.title}\nResume session ${s.sessionId}`;
-        row.appendChild(h("span", "label", s.title));
-        row.appendChild(h("span", "meta", relTime(s.mtimeMs)));
-        clickable(row, `h:${s.sessionId}`, () => this.a.openHistory(s));
+    const scroll = r.appendChild(h("div", "sb-scroll"));
+    // Keep the list where the user scrolled it (it is rebuilt on every change):
+    // the position is tracked here, so two rebuilds in one frame can't lose it.
+    const key = this.filterOpen ? "search" : "list";
+    if (key !== this.scrollKey) {
+      this.scrollKey = key;
+      this.scrollTop = 0;
+    }
+    scroll.onscroll = () => (this.scrollTop = scroll.scrollTop);
+    const keepScroll = () => (scroll.scrollTop = this.scrollTop);
+    if (this.filterOpen) {
+      this.drawFiltered(m, scroll);
+      keepScroll();
+      if (m.monitor) r.appendChild(m.monitor);
+      this.drawFooter(m, r);
+      r.appendChild(resizeHandle());
+      return;
+    }
+    if (m.current) {
+      const order = m.chats; // already in display order (order.ts)
+      const index = new Map(order.map((c, i) => [c.id, i]));
+      for (const g of GROUPS) {
+        const list = order.filter((c) => c.group === g);
+        if (g === "ended") this.drawNewRow(m, scroll);
+        if (!list.length) continue;
+        const foldable = g === "ended";
+        const shut = foldable && isFolded("ended");
+        scroll.appendChild(this.section(`${GROUP_LABEL[g]} · ${list.length}`, foldable ? "ended" : null, shut, g));
+        if (!shut) for (const c of list) scroll.appendChild(this.chatRow(m, c, index.get(c.id) ?? 99));
+      }
+      if (!order.some((c) => c.group === "ended")) this.drawNewRow(m, scroll);
+      if (!order.length) scroll.appendChild(h("div", "sb-empty", "No chats yet. Start one with ⌘T."));
+
+      // HISTORY (folded until opened; remembered)
+      const shut = isFolded("history");
+      scroll.appendChild(this.section(`HISTORY · ${m.history.length}`, "history", shut, "history"));
+      if (!shut) {
+        if (m.history.length === 0) scroll.appendChild(h("div", "sb-empty", "No saved sessions"));
+        for (const s of m.history) scroll.appendChild(this.historyRow(s, () => this.a.openHistory(s)));
       }
     }
+    keepScroll();
 
     if (m.monitor) r.appendChild(m.monitor);
     this.drawFooter(m, r);
     r.appendChild(resizeHandle());
+  }
+
+  private drawNewRow(m: SidebarModel, scroll: HTMLElement) {
+    if (m.editing?.kind === "new") {
+      const row = scroll.appendChild(h("div", "sb-item"));
+      row.appendChild(h("span", "st st-none"));
+      row.appendChild(this.input(m, "Name (optional), then Enter"));
+    } else {
+      const add = scroll.appendChild(h("div", "sb-item sb-new"));
+      add.appendChild(h("span", "st")).appendChild(icon("plus", 14));
+      add.appendChild(h("span", "label", "New chat"));
+      add.appendChild(h("span", "meta", "⌘T"));
+      clickable(add, "new", () => this.a.startNewChat());
+    }
+  }
+
+  /** A group header; foldable ones show ▸/▾ and remember their state. */
+  private section(text: string, foldKey: string | null, shut: boolean, kind: string): HTMLElement {
+    const sec = h("div", `sb-section sb-group g-${kind}${foldKey ? " foldable" : ""}`);
+    if (foldKey) {
+      sec.appendChild(h("span", `chev${shut ? "" : " open"}`, "▸"));
+      sec.setAttribute("role", "button");
+      sec.setAttribute("aria-expanded", String(!shut));
+      sec.title = shut ? "Show" : "Hide";
+      clickable(sec, `fold:${foldKey}`, () => {
+        setFolded(foldKey, !shut);
+        this.redraw();
+      });
+    }
+    sec.appendChild(h("span", "grow", text));
+    return sec;
+  }
+
+  private historyRow(s: SessionInfo, go: () => void, project?: string): HTMLElement {
+    const row = h("div", "sb-item history");
+    row.title = `${s.title}\nResume session ${s.sessionId}`;
+    row.appendChild(h("span", "label", s.title));
+    if (project) row.appendChild(h("span", "tag proj", project));
+    row.appendChild(h("span", "meta", relTime(s.mtimeMs)));
+    clickable(row, `h:${s.sessionId}`, go);
+    return row;
   }
 
   private drawFooter(m: SidebarModel, r: HTMLElement) {
@@ -422,7 +520,10 @@ export class Sidebar {
 
     const sc = r.appendChild(h("div", "rail-scroll"));
     if (m.current) {
-      m.chats.forEach((c, i) => sc.appendChild(this.railChat(m, c, i)));
+      const shut = isFolded("ended");
+      m.chats.forEach((c, i) => {
+        if (!(shut && c.group === "ended" && !c.active)) sc.appendChild(this.railChat(m, c, i));
+      });
       const add = sc.appendChild(h("div", "rail-btn rail-new"));
       add.appendChild(icon("plus", 17));
       add.title = "New chat (⌘T)";
@@ -456,15 +557,23 @@ export class Sidebar {
     return b;
   }
 
-  /** "Find chat": the chats (and saved sessions) whose name matches. */
-  private drawFiltered(m: SidebarModel, scroll: HTMLElement) {
+  /** The search field and the + button; the field is reused so typing is never interrupted. */
+  private searchBox(m: SidebarModel): HTMLElement {
+    const row = h("div", "sb-search");
     let inp = this.filterEl;
     if (!inp) {
       inp = this.filterEl = h("input", "sb-input sb-filter");
-      inp.placeholder = "Find a chat…";
+      inp.placeholder = "Search all chats   ⌘K";
       inp.spellcheck = false;
       inp.maxLength = 80;
-      inp.setAttribute("aria-label", "Find a chat");
+      inp.setAttribute("aria-label", "Search all chats");
+      inp.onfocus = () => {
+        if (this.filterOpen) return;
+        this.filterOpen = true;
+        this.filterSel = 0;
+        this.a.searchOpened();
+        this.redraw();
+      };
       inp.oninput = () => {
         this.filter = this.filterEl!.value;
         this.filterSel = 0;
@@ -483,7 +592,14 @@ export class Sidebar {
       inp.onkeydown = (e) => {
         if (e.key === "Escape") {
           e.preventDefault();
-          this.closeFilter();
+          if (this.filter) {
+            this.filter = this.filterEl!.value = "";
+            this.filterSel = 0;
+            this.redraw();
+          } else {
+            this.closeFilter();
+            this.filterEl?.blur();
+          }
         } else if (e.key === "Enter") {
           e.preventDefault();
           this.picks[this.filterSel]?.();
@@ -496,42 +612,77 @@ export class Sidebar {
       };
     }
     inp.value = this.filter;
-    const box = scroll.appendChild(h("div", "sb-filter-row"));
-    box.appendChild(inp);
-    const q = this.filter.trim().toLowerCase();
-    const has = (s: string | null | undefined) => !!s && s.toLowerCase().includes(q);
-    const chats = m.chats.map((c, i) => ({ c, i })).filter(({ c }) => !q || has(c.name) || has(c.step) || has(c.tag));
-    const hist = q ? m.history.filter((s) => has(s.title)) : [];
+    row.appendChild(h("span", "sb-search-ico")).appendChild(icon("search", 13));
+    row.appendChild(inp);
+    if (m.current) {
+      const plus = row.appendChild(h("button", "sb-plus"));
+      plus.type = "button";
+      plus.dataset.key = "sb-plus";
+      plus.title = "New chat (⌘T)";
+      plus.setAttribute("aria-label", "New chat");
+      plus.appendChild(icon("plus", 15));
+      plus.onclick = () => this.a.startNewChat();
+    }
+    return row;
+  }
+
+  /** Search results: open chats of every recent project, then saved sessions. */
+  private drawFiltered(m: SidebarModel, scroll: HTMLElement) {
+    const q = this.filter.trim();
     const pick = (fn: () => void) => () => {
       this.filterOpen = false;
       this.filter = "";
       this.filterSel = 0;
+      if (this.filterEl) this.filterEl.value = "";
       fn();
     };
     this.picks = [];
-    for (const { c, i } of chats) {
-      const go = pick(() => this.a.selectChat(c.id));
-      const row = scroll.appendChild(this.chatRow(m, c, i));
-      if (this.picks.length === this.filterSel) row.classList.add("kbd-sel");
-      clickable(row, c.id, go);
-      this.picks.push(go);
+    if (!q) {
+      scroll.appendChild(h("div", "sb-empty sb-hint", "Type a chat or project name. Every recent project is searched, on this Mac only."));
+      return;
     }
-    if (hist.length) {
-      const hs = scroll.appendChild(h("div", "sb-section"));
-      hs.appendChild(h("span", "grow", "HISTORY"));
-      for (const s of hist) {
-        const go = pick(() => this.a.openHistory(s));
-        const row = scroll.appendChild(h("div", "sb-item history"));
-        if (this.picks.length === this.filterSel) row.classList.add("kbd-sel");
-        row.title = `${s.title}\nResume session ${s.sessionId}`;
-        row.appendChild(h("span", "label", s.title));
-        row.appendChild(h("span", "meta", relTime(s.mtimeMs)));
-        clickable(row, `h:${s.sessionId}`, go);
+    const found = search(m.search, q);
+    const groups: [string, SearchRow[]][] = [
+      ["THIS PROJECT", found.filter((r) => r.chat && r.here)],
+      ["OTHER PROJECTS", found.filter((r) => r.chat && !r.here)],
+      ["HISTORY", found.filter((r) => r.history)],
+    ];
+    let selEl: HTMLElement | null = null;
+    for (const [title, rows] of groups) {
+      if (!rows.length) continue;
+      scroll.appendChild(h("div", "sb-section", `${title} · ${rows.length}`));
+      for (const r of rows) {
+        let row: HTMLElement;
+        let go: () => void;
+        if (r.chat) {
+          const c = r.chat;
+          go = pick(() => this.a.selectChat(c.id));
+          row = this.chatRow(m, c, 99, true);
+          if (!r.here) row.querySelector(".label")?.after(h("span", "tag proj", r.projectName));
+        } else {
+          const s = r.history!;
+          go = pick(() => (r.here ? this.a.openHistory(s) : this.a.openHistoryIn(r.projectPath, s)));
+          row = this.historyRow(s, go, r.here ? undefined : r.projectName);
+        }
+        if (this.picks.length === this.filterSel) {
+          row.classList.add("kbd-sel");
+          selEl = row;
+        }
+        clickable(row, `s:${r.key}`, go);
+        scroll.appendChild(row);
         this.picks.push(go);
       }
     }
-    if (!this.picks.length) scroll.appendChild(h("div", "sb-empty", q ? `Nothing matches “${this.filter.trim()}”` : "No chats yet"));
-    else scroll.appendChild(h("div", "sb-empty sb-hint", "Enter opens · ↑ ↓ choose · Esc closes"));
+    if (!this.picks.length) scroll.appendChild(h("div", "sb-empty", `Nothing matches “${q}”`));
+    else scroll.appendChild(h("div", "sb-empty sb-hint", "Enter opens · ↑ ↓ choose · Esc clears"));
+    const sel = selEl;
+    if (sel) {
+      // After the caller restored the old position.
+      queueMicrotask(() => {
+        sel.scrollIntoView({ block: "nearest" });
+        this.scrollTop = scroll.scrollTop;
+      });
+    }
   }
 
   private picks: (() => void)[] = [];
@@ -560,7 +711,7 @@ export class Sidebar {
     return menu;
   }
 
-  private chatRow(m: SidebarModel, c: ChatView, i: number): HTMLElement {
+  private chatRow(m: SidebarModel, c: ChatView, i: number, inSearch = false): HTMLElement {
     const row = h(
       "div",
       `sb-item${c.active && m.view === "chat" ? " active" : ""}${c.unread ? " unread" : ""}${c.exited ? " exited" : ""}${c.step ? " two" : ""}`,
@@ -583,13 +734,13 @@ export class Sidebar {
       act.title = c.activity.title;
       row.classList.add("two");
     }
-    if (c.collision) row.appendChild(h("span", "warn-ico", "⚠")).title = c.collision;
+    if (c.collision) row.appendChild(h("span", "warn-ico", "⚠\uFE0E")).title = c.collision;
     if (c.tag) {
       row.title = `${tip}\nRunning in ${c.tag} — read-only live view`;
       row.appendChild(h("span", "tag", c.tag));
     }
-    if (c.tag) {
-      clickable(row, c.id, () => this.a.selectChat(c.id));
+    if (c.tag || inSearch) {
+      if (!inSearch) clickable(row, c.id, () => this.a.selectChat(c.id));
       return row;
     }
     const ren = row.appendChild(h("button", "close rename"));

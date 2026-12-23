@@ -140,8 +140,8 @@ export interface Toucher {
 
 export interface Collision {
   keys: string[];
-  a: Toucher;
-  b: Toucher;
+  /** Two or more chats; each shares at least one of `files` with another. */
+  chats: Toucher[];
   files: string[];
 }
 
@@ -149,35 +149,46 @@ const RECENT = 60 * 60e3;
 
 const doneKey = (a: Toucher, b: Toucher, path: string) => [...[a.id, b.id].sort(), path].join("|");
 
-/** Pairs of open chats that both changed the same file within the last hour,
- *  without the files already dealt with (see `settle`). */
+/** Groups of open chats that changed the same files within the last hour,
+ *  without the files already dealt with (see `settle`). Chats linked by shared
+ *  files form one group, so 5 chats on one file give one warning, not 10. */
 export function findCollisions(chats: Toucher[], done: Set<string>, now = Date.now()): Collision[] {
   const recent = chats.map((c) => new Map(c.files.filter((f) => f.lastMs && now - f.lastMs < RECENT).map((f) => [f.path, f])));
-  const out: Collision[] = [];
+  const parent = chats.map((_, i) => i);
+  const root = (i: number): number => (parent[i] === i ? i : (parent[i] = root(parent[i])));
+  const keys = new Map<number, string[]>();
+  const files = new Map<number, Set<string>>();
+  const pairs: [number, number, string[], string[]][] = [];
   for (let i = 0; i < chats.length; i++) {
     for (let j = i + 1; j < chats.length; j++) {
       const shared = [...recent[i].values()].filter((f) => recent[j].has(f.path) && !done.has(doneKey(chats[i], chats[j], f.path)));
       if (!shared.length) continue;
-      out.push({
-        keys: shared.map((f) => doneKey(chats[i], chats[j], f.path)),
-        a: chats[i],
-        b: chats[j],
-        files: shared.map((f) => f.rel ?? f.path).sort(),
-      });
+      pairs.push([i, j, shared.map((f) => doneKey(chats[i], chats[j], f.path)), shared.map((f) => f.rel ?? f.path)]);
+      parent[root(j)] = root(i);
     }
   }
-  return out;
+  for (const [i, , k, f] of pairs) {
+    const r = root(i);
+    keys.set(r, [...(keys.get(r) ?? []), ...k]);
+    files.set(r, new Set([...(files.get(r) ?? []), ...f]));
+  }
+  return [...keys.keys()].map((r) => ({
+    keys: keys.get(r)!,
+    chats: chats.filter((_, i) => root(i) === r && pairs.some(([a, b]) => a === i || b === i)),
+    files: [...files.get(r)!].sort(),
+  }));
 }
 
-/** Don't warn about these files for this pair of chats again. */
+/** Don't warn about these files for these chats again. */
 export function settle(c: Collision, done: Set<string>) {
   for (const k of c.keys) done.add(k);
 }
 
-export function collisionMessage(other: string, files: string[]): string {
+export function collisionMessage(others: string[], files: string[]): string {
+  const who = others.length === 1 ? `the chat ${quoted(others[0])} is` : `the chats ${others.map(quoted).join(", ")} are`;
   return (
-    `Heads-up (via Claude Deck): the chat ${quoted(other)} is working in the same folder and also changed: ${files.slice(0, 20).map(quoted).join(", ")}. ` +
-    "Re-read these files before you edit them again, keep its changes, and don't revert work you didn't do. " +
-    "If your changes conflict with its changes, stop and tell me."
+    `Heads-up (via Claude Deck): ${who} working in the same folder and also changed: ${files.slice(0, 20).map(quoted).join(", ")}. ` +
+    "Re-read these files before you edit them again, keep their changes, and don't revert work you didn't do. " +
+    "If your changes conflict with theirs, stop and tell me."
   );
 }

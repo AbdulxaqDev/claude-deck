@@ -845,7 +845,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
             "Next Chat That Needs You",
             "CmdOrCtrl+J",
         )?)
-        .item(&item("find_chat", "Find Chat…", "CmdOrCtrl+K")?)
+        .item(&item("find_chat", "Search Chats…", "CmdOrCtrl+K")?)
         .item(&item("focus_terminal", "Type in Chat", "CmdOrCtrl+L")?)
         .separator();
     for i in 1..=9 {

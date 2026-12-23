@@ -6,6 +6,7 @@
 import "./activity.css";
 import { invoke } from "@tauri-apps/api/core";
 import { clickable, h } from "./dom";
+import { claudeGlyph } from "./sidebar";
 
 export type ActKind = "shell" | "agent" | "monitor" | "wakeup" | "cron" | "tool";
 export type ActStatus = "running" | "scheduled" | "completed" | "failed" | "killed" | "stopped" | "unknown";
@@ -59,7 +60,8 @@ interface Actions {
   open(chatId: string): void;
 }
 
-/** Finished items stay visible this long before folding into "N finished". */
+/** Failed items stay in the strip this long (evidence); finished ones leave at once
+ *  and are listed behind the "✓ N" button in the title bar. */
 const RECENT_MS = 90_000;
 const NOUN: Record<ActKind, [string, string]> = {
   shell: ["shell", "shells"],
@@ -140,6 +142,7 @@ export class Activity {
   private outSeq = 0;
   private outTimer = 0;
   private stripKey = "";
+  private recentUntil = 0;
   private outKey = "";
 
   constructor(
@@ -168,6 +171,22 @@ export class Activity {
     const st = this.get(chatId);
     st.sinceMs = Date.now();
     st.nextMs = 0;
+  }
+
+  /** How many items of this chat have finished (title-bar button). */
+  finishedCount(chatId: string): number {
+    return this.items(chatId).filter((i) => !isLive(i)).length;
+  }
+
+  get finishedShown(): boolean {
+    return this.showFinished;
+  }
+
+  /** Show or hide the finished items in the strip. */
+  toggleFinished(active: ActChat | null) {
+    this.showFinished = !this.showFinished;
+    this.stripKey = "";
+    this.update(active);
   }
 
   /** Something happened in the chat (hook event): look again soon. */
@@ -210,6 +229,12 @@ export class Activity {
       el.textContent = due ? (due > now ? `in ${elapsed(due - now)}` : "now") : elapsed(now - since);
     }
     if (document.hidden) return;
+    // A failed item that has been shown for 90 s leaves the strip without waiting for another event.
+    if (this.recentUntil && now > this.recentUntil) {
+      this.recentUntil = 0;
+      this.stripKey = "";
+      this.a.changed();
+    }
     const chats = this.a.chats();
     const ids = new Set(chats.map((c) => c.id));
     for (const id of [...this.state.keys()]) if (!ids.has(id)) this.state.delete(id);
@@ -254,9 +279,11 @@ export class Activity {
     const items = active ? this.items(active.id) : [];
     const now = Date.now();
     const live = items.filter(isLive);
-    const recent = items.filter((i) => !isLive(i) && (i.endedMs ?? 0) > now - RECENT_MS);
+    // Only failures stay for a while (they are evidence); finished work leaves at once.
+    const recent = items.filter((i) => !isLive(i) && i.status === "failed" && (i.endedMs ?? 0) > now - RECENT_MS);
     const older = items.filter((i) => !isLive(i) && !recent.includes(i));
     const bg = live.filter((i) => i.kind !== "tool");
+    this.recentUntil = recent.length ? Math.min(...recent.map((i) => (i.endedMs ?? 0) + RECENT_MS)) : 0;
     // Rebuild only when something visible changed (render() runs often).
     const key = [active?.id, this.state.get(active?.id ?? "")?.sig, recent.length, older.length, this.showFinished, this.open?.itemId].join("\u0000");
     if (key === this.stripKey) return;
@@ -274,26 +301,19 @@ export class Activity {
       head.appendChild(h("span", "act-head-text", countLabel(items)));
     } else {
       head.appendChild(h("span", "act-dot"));
-      head.appendChild(h("span", "act-head-text", "Nothing running"));
+      head.appendChild(h("span", "act-head-text", this.showFinished ? "Finished" : "Failed recently"));
     }
     const row = strip.appendChild(h("div", "act-chips"));
     for (const i of live) row.appendChild(this.chip(active, i, now));
     for (const i of recent) row.appendChild(this.chip(active, i, now));
-    if (older.length) {
-      const more = row.appendChild(h("button", "act-more", this.showFinished ? "Hide finished" : `${older.length} finished`));
-      more.onclick = () => {
-        this.showFinished = !this.showFinished;
-        this.stripKey = "";
-        this.update(active);
-      };
-      if (this.showFinished) for (const i of older) row.appendChild(this.chip(active, i, now));
-    }
+    if (this.showFinished) for (const i of older) row.appendChild(this.chip(active, i, now));
   }
 
   private chip(chat: ActChat, i: ActItem, now: number): HTMLElement {
     const el = h("div", `act-chip k-${i.kind} s-${i.status}${this.open?.itemId === i.id ? " open" : ""}`);
-    const ico = el.appendChild(h("span", "act-ico", ICON[i.kind]));
-    if (isLive(i) && i.status === "running") ico.classList.add("pulse");
+    const agentAtWork = i.kind === "agent" && i.status === "running";
+    const ico = el.appendChild(agentAtWork ? claudeGlyph("act-ico st-agent") : h("span", "act-ico", ICON[i.kind]));
+    if (isLive(i) && i.status === "running" && !agentAtWork) ico.classList.add("pulse");
     const text = el.appendChild(h("span", "act-text"));
     const top = text.appendChild(h("span", "act-title", i.kind === "tool" ? `${i.sub ?? "Tool"} · ${i.title}` : i.title));
     top.title = i.title;
@@ -433,35 +453,5 @@ export class Activity {
     });
     if (first) close.focus();
     schedule();
-  }
-
-  // ------------------------------------------------------------ Inbox
-
-  /** "RUNNING NOW" across all chats, inserted at the top of the Inbox page. */
-  renderOverview(page: HTMLElement | null) {
-    if (!page) return;
-    const chats = this.a.chats();
-    const now = Date.now();
-    const rows = chats
-      .map((c) => ({ c, items: this.items(c.id).filter((i) => isLive(i) && i.kind !== "tool") }))
-      .filter((r) => r.items.length);
-    if (!rows.length) return;
-    const total = rows.reduce((n, r) => n + r.items.length, 0);
-    const sec = h("section", "act-overview");
-    sec.appendChild(h("div", "desk-sec", `RUNNING NOW · ${total}`));
-    for (const { c, items } of rows) {
-      const card = sec.appendChild(h("div", "act-ov-card"));
-      const top = card.appendChild(h("div", "act-ov-head"));
-      const name = top.appendChild(h("button", "desk-name", c.name));
-      name.onclick = () => this.a.open(c.id);
-      top.appendChild(h("span", "desk-proj", c.projectName));
-      top.appendChild(h("span", "grow"));
-      top.appendChild(h("span", "act-ov-count", countLabel(items)));
-      const chipRow = card.appendChild(h("div", "act-chips"));
-      for (const i of items) chipRow.appendChild(this.chip(c, i, now));
-    }
-    const h1 = page.querySelector("h1");
-    if (h1?.nextSibling) page.insertBefore(sec, h1.nextSibling);
-    else page.appendChild(sec);
   }
 }

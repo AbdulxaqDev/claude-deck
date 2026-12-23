@@ -41,7 +41,7 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
       app("prev_chat", "CmdOrCtrl+Shift+[", "Previous chat"),
       app("next_chat", "CmdOrCtrl+Shift+]", "Next chat"),
       app("next_attention", "CmdOrCtrl+J", "Next chat that needs you", "Permission, question or finished"),
-      app("find_chat", "CmdOrCtrl+K", "Find a chat", "Type, then Enter. ↑ ↓ to choose"),
+      app("find_chat", "CmdOrCtrl+K", "Search all chats", "Every recent project. Type, ↑ ↓, Enter"),
       app("focus_terminal", "CmdOrCtrl+L", "Type in the chat", "Puts the cursor back in the terminal"),
       app("command", "CmdOrCtrl+Shift+Space", "Tell Deck what to do", "Say or type “open project …”, “inbox”, “dark theme” …"),
       app("open_project", "CmdOrCtrl+O", "Open project"),

@@ -104,6 +104,16 @@ pub fn build_command(opts: &SpawnOpts) -> CommandBuilder {
         "TMUX_PANE",
         "CLAUDECODE",
         "CLAUDE_CODE_ENTRYPOINT",
+        // Set by Claude Code for programs it runs. Inherited (Deck started from a
+        // chat), they would hide Deck's sessions from /resume or route messages
+        // to the wrong session.
+        "CLAUDE_CODE_CHILD_SESSION",
+        "CLAUDE_CODE_MESSAGING_SOCKET",
+        "CLAUDE_CODE_MESSAGING_TOKEN",
+        "CLAUDE_CODE_BRIDGE_SESSION_ID",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_JOB_DIR",
+        "CLAUDE_CODE_TMPDIR",
         "ITERM_SESSION_ID",
         "TERM_SESSION_ID",
     ] {
@@ -863,5 +873,6 @@ mod tests {
         assert_eq!(cmd.get_env("TERM_PROGRAM").unwrap(), "ClaudeDeck");
         assert_eq!(cmd.get_env("CLAUDE_DECK_CHAT").unwrap(), "c1");
         assert!(cmd.get_env("TMUX").is_none());
+        assert!(cmd.get_env("CLAUDE_CODE_CHILD_SESSION").is_none());
     }
 }

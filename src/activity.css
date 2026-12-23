@@ -21,8 +21,10 @@
 .act-chip.open { border-color: var(--accent); background: var(--bg-active); }
 .act-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .act-chip.k-tool { min-width: 0; background: transparent; border-style: dashed; }
-.act-chip:not(.s-running):not(.s-scheduled) { opacity: .62; }
-.act-chip:not(.s-running):not(.s-scheduled):hover { opacity: .9; }
+/* Finished chips: quieter, but still readable in every theme (no opacity). */
+.act-chip:not(.s-running):not(.s-scheduled) .act-title { color: var(--fg-dim); }
+.act-chip:not(.s-running):not(.s-scheduled) .act-sub { color: var(--fg-faint); }
+.act-chip:not(.s-running):not(.s-scheduled) .act-ico { filter: saturate(.4); }
 
 .act-ico { flex: none; width: 20px; height: 20px; border-radius: 6px; display: inline-flex; align-items: center; justify-content: center; font: 600 11px/1 ui-monospace, Menlo, monospace; color: var(--fg); background: var(--bg-active); }
 .act-ico.k-shell, .k-shell > .act-ico { color: var(--green); background: color-mix(in srgb, var(--green) 14%, transparent); }

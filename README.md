@@ -222,7 +222,7 @@ Shortcuts** (⌘/) shows the full list, including Claude Code's own keys.
 | ⌘1 … ⌘9 | Switch to chat 1…9 |
 | ⌘⇧[ / ⌘⇧] | Previous / next chat |
 | ⌘J | Next chat that needs you (any project) |
-| ⌘K | Find a chat (type, ↑ ↓, Enter) |
+| ⌘K | Search all chats, in every recent project (type, ↑ ↓, Enter) |
 | ⌘L | Put the cursor back in the terminal |
 | ⌘I / ⌘D / ⌘E | Inbox / Today / Review |
 | ⌘B | Show or hide the sidebar |

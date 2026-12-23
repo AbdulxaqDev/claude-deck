@@ -29,8 +29,10 @@ import {
   type ChatView,
   type Editing,
   type RecentProject,
+  type SearchRow,
   type SessionInfo,
 } from "./sidebar";
+import { byGroup, chatGroup } from "./order";
 
 const INSTALL_URL = "https://docs.anthropic.com/en/docs/claude-code";
 
@@ -153,6 +155,8 @@ const S = {
   collisionsDone: new Set<string>(),
   recap: null as RecapProject[] | null,
   recapErr: "",
+  /** Saved sessions of the other recent projects, for search (loaded when search opens). */
+  allHistory: new Map<string, SessionInfo[]>(),
 };
 
 const $ = (id: string) => document.getElementById(id)!;
@@ -193,6 +197,8 @@ const sidebar = new Sidebar($("sidebar"), {
   },
   closeChat: (id) => void closeChat(id),
   openHistory: (s) => void openHistory(s),
+  openHistoryIn: (p, s) => void openRecapSession(p, { sessionId: s.sessionId, title: s.title, updatedMs: s.mtimeMs, prompts: 0, files: [], lastAssistant: null }),
+  searchOpened: () => void loadAllHistory(),
   openHooks: () => void openHooksModal(),
   openInbox: () => setView("inbox"),
   openToday: () => void openToday(),
@@ -236,6 +242,7 @@ const desk = new Desk($("desk-view"), {
     if (c) c.unread = false;
     render();
   },
+  refresh: () => renderDesk(),
 });
 const review = new ReviewPanel($("review"), {
   send: (key, text) => sendToChat(key, text),
@@ -288,11 +295,9 @@ const activeExternal = (): ExternalSession | undefined => {
   const id = S.activeByProject.get(S.current.path);
   return id?.startsWith(EXT) ? S.external.find((e) => EXT + e.sessionId === id) : undefined;
 };
-/** Sidebar order: Deck chats first, then external sessions. */
-const projectEntryIds = (): string[] => [
-  ...projectChats().map((c) => c.id),
-  ...S.external.map((e) => EXT + e.sessionId),
-];
+/** Sidebar order (order.ts): needs you, working, ready, ended. ⌘1–9 and
+ *  next/previous chat follow it. */
+const projectEntryIds = (): string[] => sidebarChats().map((c) => c.id);
 const hasPerm = (c: Chat) => S.perms.some((p) => p.chatId === c.id);
 const needsAttention = (c: Chat) => hasPerm(c) || (!c.exited && c.status === "waiting") || (c.unread && c.status === "done") || !!c.blocked;
 
@@ -359,14 +364,21 @@ function changedSince(key: string, ms: number): string[] {
 }
 
 function collisionNote(id: string): string | null {
-  const c = S.collisions.find((x) => x.a.id === id || x.b.id === id);
-  return c ? `“${(c.a.id === id ? c.b : c.a).name}” also changed ${c.files.join(", ")}` : null;
+  const c = S.collisions.find((x) => x.chats.some((t) => t.id === id));
+  if (!c) return null;
+  const others = c.chats.filter((t) => t.id !== id).map((t) => `“${t.name}”`);
+  return `${others.join(", ")} also changed ${c.files.join(", ")}`;
 }
 
+/** Tell every chat in the group about the others; settled once all were told. */
 async function warnBoth(c: Collision) {
-  const a = !c.a.canSend || (await sendToChat(c.a.id, collisionMessage(c.b.name, c.files)));
-  const b = !c.b.canSend || (await sendToChat(c.b.id, collisionMessage(c.a.name, c.files)));
-  if (a && b) settle(c, S.collisionsDone);
+  let all = true;
+  for (const t of c.chats) {
+    if (!t.canSend) continue;
+    const others = c.chats.filter((o) => o !== t).map((o) => o.name);
+    if (!(await sendToChat(t.id, collisionMessage(others, c.files)))) all = false;
+  }
+  if (all) settle(c, S.collisionsDone);
   render();
 }
 
@@ -380,30 +392,33 @@ function focusActive() {
   });
 }
 
-function render() {
-  S.collisions = currentCollisions();
-  notePerms(S.perms);
+const projName = (path: string) => S.projects.find((p) => p.path === path)?.name ?? path.split("/").pop() ?? path;
+
+function chatView(c: Chat, active: Chat | undefined): ChatView {
+  const perm = hasPerm(c);
+  return {
+    id: c.id,
+    name: c.name,
+    status: c.status,
+    unread: c.unread,
+    exited: c.exited,
+    active: c === active,
+    step: chatStep(c),
+    tone: chatTone(c.sessionId),
+    perm,
+    collision: collisionNote(c.id),
+    activity: activity.badge(c.id),
+    group: chatGroup({ ...c, perm }),
+  };
+}
+
+/** The current project's chats and external sessions, in display order. */
+function sidebarChats(): ChatView[] {
   const active = activeChat();
   const ext = activeExternal();
-  const extIds = new Set(S.external.map((e) => e.sessionId));
-  sidebar.render({
-    projects: S.projects,
-    current: S.current,
-    menuOpen: S.menuOpen,
-    otherAttention: S.chats.filter((c) => c.project !== S.current?.path && needsAttention(c)).length,
-    chats: projectChats().map((c): ChatView => ({
-      id: c.id,
-      name: c.name,
-      status: c.status,
-      unread: c.unread,
-      exited: c.exited,
-      active: c === active,
-      step: chatStep(c),
-      tone: chatTone(c.sessionId),
-      perm: hasPerm(c),
-      collision: collisionNote(c.id),
-      activity: activity.badge(c.id),
-    })).concat(
+  const list = projectChats()
+    .map((c) => chatView(c, active))
+    .concat(
       S.external.map((e) => ({
         id: EXT + e.sessionId,
         name: e.title,
@@ -414,9 +429,71 @@ function render() {
         tag: e.terminal,
         step: e.ended ? null : stepLine(e.sessionId, e.status),
         collision: collisionNote(EXT + e.sessionId),
+        group: chatGroup({ status: e.ended ? null : e.status, exited: !!e.ended, unread: false }),
       })),
-    ),
-    history: S.history.filter((h) => !extIds.has(h.sessionId)),
+    );
+  return byGroup(list, (c) => c.group);
+}
+
+/** Everything search can find: open chats of every project, then saved sessions. */
+function searchRows(current: ChatView[], history: SessionInfo[]): SearchRow[] {
+  const rows: SearchRow[] = [];
+  const here = S.current?.path ?? "";
+  const open = new Set(S.chats.map((c) => c.sessionId));
+  for (const c of current) {
+    const s = c.tag ? S.summaries.get(c.id.slice(EXT.length)) : S.summaries.get(chatById(c.id)?.sessionId ?? "");
+    rows.push({ key: c.id, name: c.name, projectName: S.current?.name ?? "", projectPath: here, here: true, chat: c, text: [c.step, s?.lastAssistant?.slice(0, 300)].filter(Boolean).join(" "), rank: 0, mtimeMs: s?.updatedMs ?? 0 });
+  }
+  for (const c of S.chats) {
+    if (c.project === here) continue;
+    const s = S.summaries.get(c.sessionId);
+    rows.push({ key: c.id, name: c.name, projectName: projName(c.project), projectPath: c.project, here: false, chat: chatView(c, undefined), text: [chatStep(c), s?.lastAssistant?.slice(0, 300)].filter(Boolean).join(" "), rank: 1, mtimeMs: s?.updatedMs ?? 0 });
+  }
+  for (const h of history) rows.push({ key: `h:${h.sessionId}`, name: h.title, projectName: S.current?.name ?? "", projectPath: here, here: true, history: h, rank: 2, mtimeMs: h.mtimeMs });
+  for (const [path, list] of S.allHistory) {
+    if (path === here || !S.projects.some((p) => p.path === path)) continue;
+    for (const h of list) {
+      if (open.has(h.sessionId)) continue;
+      rows.push({ key: `h:${h.sessionId}`, name: h.title, projectName: projName(path), projectPath: path, here: false, history: h, rank: 3, mtimeMs: h.mtimeMs });
+    }
+  }
+  return rows;
+}
+
+/** Saved sessions of every recent project, for search. Cached by Rust; at most once a minute. */
+let allHistoryAt = 0;
+async function loadAllHistory() {
+  if (Date.now() - allHistoryAt < 60_000) return;
+  allHistoryAt = Date.now();
+  const projects = S.projects.filter((p) => p.path !== S.current?.path).slice(0, 20);
+  await Promise.all(
+    projects.map(async (p) => {
+      try {
+        S.allHistory.set(p.path, await invoke<SessionInfo[]>("history_list", { project: p.path, exclude: [] }));
+      } catch {
+        S.allHistory.delete(p.path);
+      }
+    }),
+  );
+  render();
+}
+
+function render() {
+  S.collisions = currentCollisions();
+  notePerms(S.perms);
+  const active = activeChat();
+  const ext = activeExternal();
+  const extIds = new Set(S.external.map((e) => e.sessionId));
+  const shown = sidebarChats();
+  const history = S.history.filter((h) => !extIds.has(h.sessionId));
+  sidebar.render({
+    projects: S.projects,
+    current: S.current,
+    menuOpen: S.menuOpen,
+    otherAttention: S.chats.filter((c) => c.project !== S.current?.path && needsAttention(c)).length,
+    chats: shown,
+    history,
+    search: searchRows(shown, history),
     editing: S.editing,
     draft: S.draft,
     hooks: S.hooks
@@ -447,6 +524,7 @@ function render() {
   renderDesk();
   activity.update(actChats().find((c) => c.active) ?? null);
   renderVoiceButton();
+  renderFinishedButton();
   renderReviewButton();
   updateBadge();
   rememberChats();
@@ -470,11 +548,11 @@ function renderDesk() {
   el.hidden = S.view === "chat";
   if (S.view === "chat") return;
   // Don't rebuild under the user's fingers (a deny reason being typed).
-  if (document.activeElement?.classList.contains("perm-reason") && el.contains(document.activeElement)) return;
+  const typing = document.activeElement?.classList;
+  if ((typing?.contains("perm-reason") || typing?.contains("desk-reply")) && el.contains(document.activeElement)) return;
   if (S.view === "system") monitor.mount(el);
   else if (S.view === "inbox") {
     desk.renderInbox(deskChats(), S.perms, S.collisions, !!S.hooks?.enabled && !S.info?.statusSocketError);
-    activity.renderOverview(el.querySelector<HTMLElement>(".desk"));
   } else if (S.view === "keys") desk.renderPage(shortcutsPage(() => showThemes()));
   else if (S.view === "news") {
     desk.renderPage(
@@ -509,7 +587,6 @@ async function reportProblem(version: string, feature: string) {
 }
 
 function deskChats(): DeskChat[] {
-  const projName = (path: string) => S.projects.find((p) => p.path === path)?.name ?? path.split("/").pop() ?? path;
   const out: DeskChat[] = S.chats.map((c) => {
     const s = S.summaries.get(c.sessionId);
     return {
@@ -527,6 +604,9 @@ function deskChats(): DeskChat[] {
       queued: c.queue.length,
       blocked: c.blocked,
       updatedMs: s?.updatedMs ?? null,
+      projectPath: c.project,
+      asleep: c.asleep,
+      activity: activity.badge(c.id)?.live ? activity.badge(c.id)?.text : null,
     };
   });
   if (S.current) {
@@ -549,6 +629,7 @@ function deskChats(): DeskChat[] {
         queued: 0,
         blocked: null,
         updatedMs: s?.updatedMs ?? e.mtimeMs,
+        projectPath: S.current.path,
       });
     }
   }
@@ -621,6 +702,22 @@ function renderVoiceButton() {
   b.classList.toggle("on", voice.openMode === "write");
   $("title-command").classList.toggle("on", voice.openMode === "command");
 }
+
+/** "✓ N" in the title bar: finished shells/agents of the chat in view, out of the way. */
+function renderFinishedButton() {
+  const b = $("title-finished");
+  const c = S.view === "chat" ? activeChat() : undefined;
+  const n = c ? activity.finishedCount(c.id) : 0;
+  b.hidden = !n;
+  if (!n) return;
+  b.textContent = `✓ ${n}`;
+  b.title = `${n} shell${n === 1 ? "" : "s"} and agent${n === 1 ? "" : "s"} finished in this chat. Click to ${activity.finishedShown ? "hide" : "show"} them.`;
+  b.classList.toggle("on", activity.finishedShown);
+}
+$("title-finished").onclick = () => {
+  activity.toggleFinished(actChats().find((c) => c.active) ?? null);
+  renderFinishedButton();
+};
 
 function renderReviewButton() {
   const b = $("title-review");
@@ -1917,8 +2014,8 @@ function onMenu(id: string) {
       toggleSidebar();
       break;
     case "find_chat":
-      if (S.view !== "chat") setView("chat");
-      if (S.current) sidebar.openFilter();
+      if (S.view === "inbox") desk.focusSearch();
+      else sidebar.openFilter();
       break;
     case "rename_chat":
       if (active) {
