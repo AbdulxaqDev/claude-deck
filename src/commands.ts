@@ -110,7 +110,7 @@ export function fromModel(action: string, value: string, lists: Lists): Action[]
     }
     case "showPage":
     case "setTheme":
-      return value in PAGES ? [{ kind: "page", id: value, name: value }] : [];
+      return Object.prototype.hasOwnProperty.call(PAGES, value) ? [{ kind: "page", id: value, name: value }] : [];
     default:
       return [];
   }

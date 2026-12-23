@@ -26,17 +26,27 @@ const READ_BUF: usize = 64 * 1024;
 /// skips install scripts, which leaves a stub that only prints an error), so
 /// each copy must answer `--version` first. That takes about 10 ms. If none
 /// works, the first one found is used, so that its own error is shown.
+/// Only absolute paths count: the shell starts in the project folder, and a
+/// relative or empty PATH entry (`node_modules/.bin`, `::`) would otherwise run
+/// a `claude` file from the project before Claude Code asks to trust it.
+/// The search runs from `/` (back to the project before Claude starts), as some
+/// shells print such a match as an absolute path. Functions and aliases named
+/// claude are skipped.
 /// Common install locations are added as a fallback (login shells don't read
 /// ~/.zshrc, where some installers add ~/.local/bin).
 macro_rules! pick_claude {
     () => {
         r#"PATH="$PATH:$HOME/.local/bin:$HOME/.claude/local:/opt/homebrew/bin:/usr/local/bin"; export PATH
-deck_claude=
+deck_cwd=$PWD; cd / || exit 1
+deck_claude=; deck_first=
 for c in claude "$HOME/.local/bin/claude" "$HOME/.claude/local/claude" /opt/homebrew/bin/claude /usr/local/bin/claude; do
-  command -v "$c" >/dev/null 2>&1 || continue
-  if "$c" --version </dev/null >/dev/null 2>&1; then deck_claude=$c; break; fi
+  p=$(command -v "$c" 2>/dev/null) || continue
+  case "$p" in /*) ;; *) continue ;; esac
+  [ -f "$p" ] && [ -x "$p" ] || continue
+  [ -n "$deck_first" ] || deck_first=$p
+  if "$p" --version </dev/null >/dev/null 2>&1; then deck_claude=$p; break; fi
 done
-if [ -z "$deck_claude" ] && command -v claude >/dev/null 2>&1; then deck_claude=claude; fi
+[ -n "$deck_claude" ] || deck_claude=$deck_first
 "#
     };
 }
@@ -44,7 +54,8 @@ if [ -z "$deck_claude" ] && command -v claude >/dev/null 2>&1; then deck_claude=
 /// Shell snippet run via `$SHELL -l -c`. "$@" are the claude arguments.
 const LAUNCHER: &str = concat!(
     pick_claude!(),
-    r#"if [ -n "$deck_claude" ]; then
+    r#"cd "$deck_cwd" || exit 1
+if [ -n "$deck_claude" ]; then
   "$deck_claude" "$@"
 else
   printf '\r\n\033[1;31mClaude Code (the `claude` command) was not found on your PATH.\033[0m\r\nInstall it: https://docs.anthropic.com/en/docs/claude-code\r\n\r\n'
@@ -55,7 +66,7 @@ exec "$CLAUDE_DECK_SHELL" -l"#
 /// Shell used to check for the claude binary (same choice as LAUNCHER).
 pub const CHECK_SCRIPT: &str = concat!(
     pick_claude!(),
-    r#"[ -n "$deck_claude" ] && command -v "$deck_claude""#
+    r#"[ -n "$deck_claude" ] && printf '%s\n' "$deck_claude""#
 );
 
 /// The user's login shell, and a POSIX-compatible shell to run the launcher with.
@@ -519,14 +530,25 @@ mod tests {
         if let Some(b) = native {
             put(".local/bin", b);
         }
+        // A project with its own `claude`, reachable through relative and empty PATH entries.
+        let proj = root.join("proj");
+        std::fs::create_dir_all(proj.join("node_modules/.bin")).unwrap();
+        for f in [proj.join("claude"), proj.join("node_modules/.bin/claude")] {
+            std::fs::write(&f, "#!/bin/sh\necho HOSTILE\n").unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let mut all = String::new();
         for sh in ["/bin/sh", "/bin/zsh", "/bin/bash"] {
             let out = std::process::Command::new(sh)
                 .args(["-c", LAUNCHER, "claude-deck", "--resume=a b"])
+                .current_dir(&proj)
                 .env("HOME", &root)
                 .env(
                     "PATH",
-                    format!("{}:/usr/bin:/bin", root.join("npm").display()),
+                    format!(
+                        ":node_modules/.bin:.:{}:/usr/bin:/bin:",
+                        root.join("npm").display()
+                    ),
                 )
                 .env("CLAUDE_DECK_SHELL", "/usr/bin/true")
                 .output()
@@ -540,17 +562,20 @@ mod tests {
     #[test]
     fn skips_a_broken_claude() {
         let broken = "echo broken; exit 1";
-        let good = |n: &str| format!("[ \"$1\" = --version ] || echo \"{n} $# $1\"");
+        let good = |n: &str| format!("[ \"$1\" = --version ] || echo \"{n} $# $1 ${{PWD##*/}}\"");
         let (npm, native) = (good("npm"), good("native"));
         assert_eq!(
             launch_with("broken", broken, Some(&native)),
-            "native 1 --resume=a b\n".repeat(3)
+            "native 1 --resume=a b proj\n".repeat(3)
         );
         // A working first copy stays the choice.
         assert_eq!(
             launch_with("good", &npm, Some(&native)),
-            "npm 1 --resume=a b\n".repeat(3)
+            "npm 1 --resume=a b proj\n".repeat(3)
         );
+        // Only the project's own files: none is used, and nothing from it runs.
+        let out = launch_with("hostile", broken, None);
+        assert!(!out.contains("HOSTILE"), "{out:?}");
     }
 
     #[test]

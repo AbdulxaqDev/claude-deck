@@ -92,6 +92,12 @@ impl Approvals {
     pub fn decide(&self, id: &str, choice: Choice, message: Option<String>) -> Result<(), String> {
         let p = self.pending.lock().unwrap().remove(id);
         let p = p.ok_or("this request is no longer pending")?;
+        // Never allow what Deck couldn't show in full, and "always" only for rules it described.
+        let choice = match choice {
+            Choice::Allow | Choice::AllowAlways if p.req.cut => Choice::Terminal,
+            Choice::AllowAlways if p.req.always.is_empty() => Choice::Allow,
+            c => c,
+        };
         let _ = p.tx.send((choice, message));
         Ok(())
     }

@@ -12,6 +12,9 @@
 # the helper sends "<chat id> <state>" to the app's unix socket. Anywhere else it
 # does nothing. Apart from "permission" it never prints or blocks; it always exits 0.
 
+# Hooks run in the project folder: only system tools, never a project's own `nc` or `grep`.
+PATH=/usr/bin:/bin; export PATH
+
 [ -n "$CLAUDE_DECK_SOCK" ] && [ -n "$CLAUDE_DECK_CHAT" ] || exit 0
 [ -S "$CLAUDE_DECK_SOCK" ] || exit 0
 
