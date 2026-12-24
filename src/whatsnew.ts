@@ -21,6 +21,17 @@ interface Version {
 
 const VERSIONS: Version[] = [
   {
+    version: "0.9.1",
+    features: [
+      {
+        id: "strip-row",
+        title: "Running shells and agents in one row",
+        what: "The cards at the top of a chat no longer stack over it. They stay in one row that scrolls sideways and gets smaller in narrow windows.",
+        steps: ["Ask Claude to run a few agents in the background.", "Make the window narrow: the cards shrink instead of stacking.", "Click an agent card to see what it is doing."],
+      },
+    ],
+  },
+  {
     version: "0.9.0",
     features: [
       {
