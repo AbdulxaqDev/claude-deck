@@ -1,7 +1,7 @@
 /* Running shells / agents: strip above the terminal, output drawer, sidebar
    badge and Inbox section. Colors only from :root variables (themes). */
 
-#act-strip { flex: none; display: flex; align-items: flex-start; gap: 12px; padding: 7px 12px; background: var(--bg-sidebar); border-bottom: 1px solid var(--border); animation: act-drop .18s ease-out; max-height: 132px; overflow-y: auto; }
+#act-strip { flex: none; display: flex; align-items: center; gap: 12px; padding: 6px 12px; background: var(--bg-sidebar); border-bottom: 1px solid var(--border); animation: act-drop .18s ease-out; container-type: inline-size; container-name: actstrip; }
 #main.desk-mode #act-strip, #main.desk-mode #act-drawer { display: none !important; }
 @keyframes act-drop { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: none; } }
 
@@ -13,14 +13,21 @@
   50% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--green) 0%, transparent); }
 }
 
-.act-chips { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; gap: 6px; }
-.act-chip { display: flex; align-items: center; gap: 8px; max-width: 320px; min-width: 150px; height: 32px; padding: 0 10px 0 8px; border-radius: 8px; background: var(--bg-hover); border: 1px solid var(--border); transition: background .15s, border-color .15s, opacity .3s, transform .15s; animation: act-in .22s ease-out; }
+.act-head-short { display: none; }
+/* One row: scrolls sideways, never wraps over the chat. */
+.act-chips { flex: 1; min-width: 0; display: flex; flex-wrap: nowrap; gap: 6px; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; scroll-snap-type: x proximity; overscroll-behavior-x: contain; }
+.act-chips::-webkit-scrollbar { display: none; }
+.act-chips > * { flex: none; scroll-snap-align: start; }
+.act-chips.more-right { mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent); }
+.act-chips.more-left { mask-image: linear-gradient(to right, transparent, #000 36px); }
+.act-chips.more-left.more-right { mask-image: linear-gradient(to right, transparent, #000 36px, #000 calc(100% - 36px), transparent); }
+.act-chip { display: flex; align-items: center; gap: 8px; width: 260px; min-width: 0; height: 36px; padding: 0 10px 0 8px; border-radius: 8px; background: var(--bg-hover); border: 1px solid var(--border); transition: background .15s, border-color .15s, opacity .3s, transform .15s; animation: act-in .22s ease-out; }
 @keyframes act-in { from { opacity: 0; transform: scale(.96); } to { opacity: 1; transform: none; } }
 .act-chip[role="button"]:hover { background: var(--bg-active); border-color: color-mix(in srgb, var(--fg-faint) 50%, var(--border)); }
 .act-chip[role="button"]:active { transform: scale(.98); }
 .act-chip.open { border-color: var(--accent); background: var(--bg-active); }
 .act-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-.act-chip.k-tool { min-width: 0; background: transparent; border-style: dashed; }
+.act-chip.k-tool { width: auto; max-width: 260px; min-width: 0; background: transparent; border-style: dashed; }
 /* Finished chips: quieter, but still readable in every theme (no opacity). */
 .act-chip:not(.s-running):not(.s-scheduled) .act-title { color: var(--fg-dim); }
 .act-chip:not(.s-running):not(.s-scheduled) .act-sub { color: var(--fg-faint); }
@@ -43,6 +50,17 @@
 
 .act-more { height: 32px; padding: 0 10px; border-radius: 8px; color: var(--fg-faint); font-size: 12px; border: 1px dashed var(--border); }
 .act-more:hover { color: var(--fg); background: var(--bg-hover); }
+
+/* Narrow windows: smaller cards, then title only, then the number only. */
+@container actstrip (max-width: 1000px) {
+  .act-head-text { display: none; }
+  .act-head-short { display: inline; }
+  .act-chip { width: 210px; }
+}
+@container actstrip (max-width: 520px) {
+  .act-chip { width: 170px; height: 30px; }
+  .act-sub { display: none; }
+}
 
 /* ---------- drawer ---------- */
 #act-drawer { position: absolute; top: var(--titlebar-h); right: 0; bottom: 0; z-index: 9; width: min(480px, 70%); display: flex; flex-direction: column; background: var(--bg-sidebar); border-left: 1px solid var(--border); box-shadow: -14px 0 36px color-mix(in srgb, var(--bg) 70%, transparent); transform: translateX(16px); opacity: 0; transition: transform .2s ease-out, opacity .2s ease-out; }

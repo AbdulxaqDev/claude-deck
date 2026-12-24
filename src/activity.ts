@@ -294,11 +294,16 @@ export class Activity {
       return;
     }
     strip.hidden = false;
+    // The strip is rebuilt while agents work: keep the row where the user scrolled it.
+    const was = strip.querySelector<HTMLElement>(".act-chips")?.scrollLeft ?? 0;
     strip.replaceChildren();
     const head = strip.appendChild(h("div", "act-head"));
     if (bg.length) {
       head.appendChild(h("span", "act-dot live"));
       head.appendChild(h("span", "act-head-text", countLabel(items)));
+      // Narrow windows show only the number.
+      head.appendChild(h("span", "act-head-short", `${bg.length} running`));
+      head.title = countLabel(items);
     } else {
       head.appendChild(h("span", "act-dot"));
       head.appendChild(h("span", "act-head-text", this.showFinished ? "Finished" : "Failed recently"));
@@ -307,6 +312,27 @@ export class Activity {
     for (const i of live) row.appendChild(this.chip(active, i, now));
     for (const i of recent) row.appendChild(this.chip(active, i, now));
     if (this.showFinished) for (const i of older) row.appendChild(this.chip(active, i, now));
+    // One row that scrolls sideways (never stacks over the chat); the mouse wheel
+    // scrolls it too, and a soft edge shows there is more.
+    const edges = () => {
+      const more = row.scrollWidth - row.clientWidth;
+      row.classList.toggle("more-left", row.scrollLeft > 2);
+      row.classList.toggle("more-right", more > 2 && row.scrollLeft < more - 2);
+    };
+    row.onscroll = edges;
+    row.addEventListener(
+      "wheel",
+      (e) => {
+        if (Math.abs(e.deltaY) <= Math.abs(e.deltaX) || row.scrollWidth <= row.clientWidth) return;
+        e.preventDefault();
+        row.scrollLeft += e.deltaY;
+      },
+      { passive: false },
+    );
+    requestAnimationFrame(() => {
+      row.scrollLeft = was;
+      edges();
+    });
   }
 
   private chip(chat: ActChat, i: ActItem, now: number): HTMLElement {
@@ -326,7 +352,10 @@ export class Activity {
     } else el.appendChild(h("span", `act-mark m-${i.status}`, MARK[i.status] ?? ""));
     el.title = [i.title, i.sub, statusWord(i), i.detail].filter(Boolean).join("\n");
     if (i.kind === "tool") el.title = `Claude is using ${i.sub ?? "a tool"} now\n${i.title}`;
-    if (i.hasOutput || i.kind === "agent") clickable(el, `act:${i.id}`, () => this.openDrawer(chat, i.id));
+    if (i.hasOutput || i.kind === "agent") {
+      el.title += i.kind === "agent" ? "\n\nClick to see what this agent is doing" : "\n\nClick to see its output";
+      clickable(el, `act:${i.id}`, () => this.openDrawer(chat, i.id));
+    }
     else el.classList.add("static");
     return el;
   }

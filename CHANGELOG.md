@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- Running shells and agents at the top of a chat stay in one row: it scrolls sideways (also with
+  the mouse wheel) and shrinks in narrow windows, instead of stacking over the chat. Pointing
+  at an agent says you can click it to see what it is doing.
+
 ### Fixed
 - "New chat" showed twice in the sidebar when no chat had ended.
 
