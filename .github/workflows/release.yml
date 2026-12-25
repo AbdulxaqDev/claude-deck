@@ -61,7 +61,7 @@ jobs:
           test "$id" = "$EXPECTED_CERT_SHA1"
           echo "APPLE_SIGNING_IDENTITY=$id" >> "$GITHUB_ENV"
       - id: tauri
-        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
+        uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1.0.1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Updater signatures (the public key is in src-tauri/tauri.conf.json).
